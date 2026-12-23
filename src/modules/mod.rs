@@ -1,0 +1,92 @@
+pub mod ai_translate;
+pub mod brightness;
+pub mod currency;
+pub mod hardware;
+pub mod pomodoro;
+
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
+
+use self::hardware::HardwareSnapshot;
+use crate::storage::rates_cache::RatesCache;
+use crate::win32::display::BrightnessBackend;
+use crate::win32::window::WM_APP_WORKER_EVENT;
+
+#[derive(Clone, Debug)]
+pub struct MonitorSnapshot {
+    pub friendly_name: String,
+    pub backend: BrightnessBackend,
+    pub percent: Option<u8>,
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub enum WorkerEvent {
+    BrightnessSnapshot {
+        generation: u64,
+        selected_idx: usize,
+        monitors: Vec<MonitorSnapshot>,
+    },
+    BrightnessApplied {
+        generation: u64,
+        monitor_idx: usize,
+        percent: u8,
+        result: Result<(), String>,
+    },
+    HardwareSnapshot {
+        generation: u64,
+        snapshot: HardwareSnapshot,
+    },
+    ProcessTerminated {
+        generation: u64,
+        name: String,
+        result: Result<(), String>,
+    },
+    CurrencyFetched {
+        generation: u64,
+        result: Result<RatesCache, String>,
+    },
+    AiResponse {
+        generation: u64,
+        result: Result<String, String>,
+        rate_limited: bool,
+    },
+}
+
+#[derive(Clone, Default)]
+pub struct WorkerEventQueue {
+    inner: Arc<Mutex<VecDeque<WorkerEvent>>>,
+}
+
+impl WorkerEventQueue {
+    pub fn push(&self, event: WorkerEvent) {
+        if let Ok(mut q) = self.inner.lock() {
+            q.push_back(event);
+        }
+    }
+
+    pub fn drain(&self) -> Vec<WorkerEvent> {
+        let Ok(mut q) = self.inner.lock() else {
+            return Vec::new();
+        };
+        q.drain(..).collect()
+    }
+}
+
+/// Safe wrapper to notify the UI thread from worker threads without exposing HWND directly.
+#[derive(Clone, Copy)]
+pub struct UiNotifier(pub isize);
+
+impl UiNotifier {
+    pub fn notify_worker_event(self) {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+        let hwnd = HWND(self.0 as *mut c_void);
+        if !hwnd.is_invalid() {
+            // SAFETY: PostMessageW fails harmlessly if the target HWND is already destroyed.
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_APP_WORKER_EVENT, WPARAM(0), LPARAM(0)) };
+        }
+    }
+}

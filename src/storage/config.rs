@@ -1,0 +1,201 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use super::atomic_write_json;
+
+pub const CONFIG_FILE_NAME: &str = "config.json";
+pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
+pub const ALT_GEMINI_MODEL: &str = "gemini-3.8-flash";
+pub const DEFAULT_OLLAMA_ENDPOINT: &str = "http://localhost:11434/v1/chat/completions";
+pub const DEFAULT_OLLAMA_MODEL: &str = "gemma3:4b";
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AppConfig {
+    pub schema_version: u32,
+    pub general: GeneralConfig,
+    pub hotkeys: HotkeysConfig,
+    pub pomodoro: PomodoroConfig,
+    pub currency: CurrencyConfig,
+    pub ai: AiConfig,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            schema_version: 1,
+            general: GeneralConfig::default(),
+            hotkeys: HotkeysConfig::default(),
+            pomodoro: PomodoroConfig::default(),
+            currency: CurrencyConfig::default(),
+            ai: AiConfig::default(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct GeneralConfig {
+    pub idle_style: String,
+    pub idle_timeout_secs: u32,
+    pub oled_pixel_shift: bool,
+    pub autostart_enabled: bool,
+    pub show_pomodoro_minutes_collapsed: bool,
+}
+
+impl Default for GeneralConfig {
+    fn default() -> Self {
+        Self {
+            idle_style: "compact".to_string(),
+            idle_timeout_secs: 15,
+            oled_pixel_shift: true,
+            autostart_enabled: false,
+            show_pomodoro_minutes_collapsed: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct HotkeysConfig {
+    pub toggle_expand: String,
+    pub toggle_sleep: String,
+    pub quick_ask: String,
+}
+
+impl Default for HotkeysConfig {
+    fn default() -> Self {
+        Self {
+            toggle_expand: "Ctrl+Alt+Space".to_string(),
+            toggle_sleep: "Ctrl+Alt+Shift+R".to_string(),
+            quick_ask: "Ctrl+Alt+Q".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct PomodoroConfig {
+    pub focus_minutes: u32,
+    pub short_break_minutes: u32,
+    pub long_break_minutes: u32,
+    pub sound_enabled: bool,
+}
+
+impl Default for PomodoroConfig {
+    fn default() -> Self {
+        Self {
+            focus_minutes: 25,
+            short_break_minutes: 5,
+            long_break_minutes: 15,
+            sound_enabled: true,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CurrencyConfig {
+    pub base: String,
+    pub quote: String,
+    pub pinned_quotes: Vec<String>,
+    pub cache_ttl_minutes: u64,
+}
+
+impl Default for CurrencyConfig {
+    fn default() -> Self {
+        Self {
+            base: "USD".to_string(),
+            quote: "IDR".to_string(),
+            pinned_quotes: vec!["IDR".to_string(), "EUR".to_string(), "JPY".to_string()],
+            cache_ttl_minutes: 60,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AiConfig {
+    pub provider: String,
+    pub gemini_model: String,
+    pub encrypted_gemini_key_b64: String,
+    pub ollama_endpoint: String,
+    pub ollama_model: String,
+    pub translate_target_lang: String,
+}
+
+impl Default for AiConfig {
+    fn default() -> Self {
+        Self {
+            provider: "gemini".to_string(),
+            gemini_model: DEFAULT_GEMINI_MODEL.to_string(),
+            encrypted_gemini_key_b64: String::new(),
+            ollama_endpoint: DEFAULT_OLLAMA_ENDPOINT.to_string(),
+            ollama_model: DEFAULT_OLLAMA_MODEL.to_string(),
+            translate_target_lang: "English".to_string(),
+        }
+    }
+}
+
+pub fn config_path(dir: &Path) -> PathBuf {
+    dir.join(CONFIG_FILE_NAME)
+}
+
+/// Read-only on startup: returns defaults without creating directories or writing files.
+pub fn load_or_default(dir: &Path) -> AppConfig {
+    let path = config_path(dir);
+    let Ok(bytes) = fs::read(&path) else {
+        return AppConfig::default();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+pub fn save(dir: &Path, cfg: &AppConfig) -> Result<(), String> {
+    atomic_write_json(&config_path(dir), cfg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::storage::{resolve_storage_dir, PORTABLE_MARKER};
+
+    #[test]
+    fn config_round_trips_with_defaults() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.ai.gemini_model, DEFAULT_GEMINI_MODEL);
+        assert_eq!(cfg.currency.base, "USD");
+        assert_eq!(cfg.currency.quote, "IDR");
+        assert_eq!(cfg.currency.cache_ttl_minutes, 60);
+
+        let json = serde_json::to_string(&cfg).unwrap();
+        let back: AppConfig = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, cfg);
+
+        // Missing fields fall back to defaults.
+        let partial: AppConfig = serde_json::from_str(r#"{"schema_version":1}"#).unwrap();
+        assert_eq!(partial.ai.provider, "gemini");
+        assert_eq!(partial.currency.pinned_quotes, vec!["IDR", "EUR", "JPY"]);
+    }
+
+    #[test]
+    fn resolves_portable_vs_appdata_storage() {
+        let tmp = std::env::temp_dir().join("robi_storage_test_portable");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let appdata = PathBuf::from(r"C:\Users\Test\AppData\Roaming");
+
+        // Without marker -> %APPDATA%\Robi
+        assert_eq!(
+            resolve_storage_dir(&tmp, Some(&appdata)),
+            appdata.join("Robi")
+        );
+
+        // With marker -> <exe_dir>\data
+        fs::write(tmp.join(PORTABLE_MARKER), b"").unwrap();
+        assert_eq!(resolve_storage_dir(&tmp, Some(&appdata)), tmp.join("data"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

@@ -1,0 +1,85 @@
+<p align="center">
+  <img src="assets/icon.svg" width="96" height="96" alt="Robi icon" />
+</p>
+
+# Robi
+
+Robi (`robi.exe`) is a native Rust Dynamic Island utility for Windows 10 (2004+, build 19041+) and Windows 11 x64. It runs on a blocking `GetMessageW` event loop with Direct2D and DirectComposition so idle CPU stays at `0.0%` and idle GPU renders `0` frames.
+
+## Highlights
+- **Single native executable under 1 MB:** No Electron, Tauri, WebView2, Chromium, or async runtime.
+- **Battery first:** Zero background polling, hybrid-GPU-safe PDH queries, and temporary `SetTimer`/`KillTimer` animations.
+- **100% `$0` budget:** Free Frankfurter v2 exchange rates (no key), Google Gemini Free Tier BYOK (no credit card), and optional offline Ollama.
+- **Fullscreen aware & click-through:** Auto-hides on fullscreen apps, games, and video using `SetWinEventHook` + `SHQueryUserNotificationState`. Shrinks to tight `180 x 28` DIP bounds when collapsed.
+
+## Modules and Robi Eyes
+1. **Focus (Pomodoro):** Monotonic `Instant` timer with UTC sleep/resume reconciliation, `25/5`, `50/10`, and `15/3` presets, tray balloon notification, and non-activating 8s alert.
+2. **Hardware Monitor:** Active-tab-only CPU %, RAM (`used/total GB`), passive PDH GPU % (never wakes sleeping dGPUs), optional Battery/NPU chips, Top 5 processes (`CPU` | `RAM`), and safe 2-step **End Task** blocking critical OS processes.
+3. **Display Brightness:** Detects internal laptop panels (`ROOT\WMI`) and external monitors (DXVA2 DDC/CI) with `65 ms` latest-wins debounced worker execution.
+4. **Currency (`FX`):** Frankfurter API v2 (`https://api.frankfurter.dev/v2`) parsed with fixed-point `i128` decimals, 60-minute disk cache, exact fixing date, and offline fallback badge.
+5. **Quick Translate & Ask AI (`Ask`):** On-demand only on `Enter`. Includes lazy inline onboarding, Windows DPAPI encrypted key storage, 3-layer quota and anti-trap guardrails, and optional local Ollama (`http://localhost:11434/v1/chat/completions`).
+- **Robi Eyes:** Capsule mascot in the collapsed pill with 5 states (`Open`, `Blink`, `Happy` green arcs on break, `Focus` orange, `Sleepy` lines after 10s idle).
+
+## OLED-Safe Idle Modes and System Tray
+Right-click the System Tray icon to switch:
+- **Idle: Compact** (default `180 x 28` DIP pill with Robi Eyes).
+- **Idle: Hairline** (shrinks to `120 x 3` DIP bar at `30%` opacity after timeout; eyes hidden).
+- **Idle: Auto-Hide** (stops rendering lit pixels; wakes on top-center hover or hotkey).
+- **Start with Windows** (non-admin `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
+- **Sleep / Wake up** (hides pill and kills all timers instantly without restarting).
+
+## Download and SmartScreen First-Run Guide
+`robi.exe` is distributed unsigned via GitHub Releases to keep the project `$0`. Before running, verify the SHA-256 checksum in PowerShell:
+
+```powershell
+Get-FileHash .\robi.exe -Algorithm SHA256
+Get-Content .\robi-x86_64-windows-sha256.txt
+```
+
+If Windows Defender SmartScreen displays "Windows protected your PC" on first launch:
+1. Click **More info**.
+2. Confirm the publisher matches your verified download, then click **Run anyway**.
+
+## Portable Mode
+Config and cached rates default to `%APPDATA%\Robi\`. Place an empty file named `robi.portable` beside `robi.exe` to store `config.json` and `rates_cache.json` inside `.\data\` instead.
+
+## `$0` Gemini AI Studio Setup (Optional)
+Tabs 1 through 4 require no account or API key. To enable Tab 5 (`Ask`):
+1. Open Tab 5 and click **Open AI Studio** (`https://aistudio.google.com/apikey`).
+2. Create a free Gemini API key (no credit card required). Both `AQ.` and `AIza` formats are accepted.
+3. Paste the key into the masked input and click **Save key**. Robi encrypts it locally with Windows DPAPI (`CRYPTPROTECT_UI_FORBIDDEN`) and sends it only in the `x-goog-api-key` header.
+4. Default model is `gemini-3.5-flash-lite` (Free Tier). Avoid paid-only models (`gemini-4-argon`, `gemini-4-carbon`, `gemini-4-neon`).
+
+To run 100% offline instead, click **Use local Ollama (offline)** with Ollama listening on `http://localhost:11434`.
+
+## Keyboard Shortcuts
+
+| Scope | Shortcut | Action |
+| --- | --- | --- |
+| Global | `Ctrl+Alt+Space` | Expand or collapse pill |
+| Global | `Ctrl+Alt+Shift+R` | Instant Sleep / Wake toggle |
+| Global | `Ctrl+Alt+Q` | Expand directly to `Ask` and focus input |
+| Expanded | `Esc` | Collapse pill |
+| Expanded | `1` to `5` | Switch tabs (outside text input) |
+| Expanded | `Tab` / `Shift+Tab` | Cycle tabs |
+| Text input | `Enter` / `Ctrl+A` | Submit / Select all |
+
+## Build From Source
+
+```powershell
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
+```
+
+## Documentation
+- [PRD](docs/PRD.md)
+- [Design System](docs/DESIGN.md)
+- [Architecture](docs/ARCHITECTURE.md)
+- [Windows API Spec](docs/WINDOWS_API_SPEC.md)
+- [Roadmap](docs/ROADMAP.md)
+- [Engineering Manual](AGENTS.md)
+
+## License
+MIT. See [LICENSE](LICENSE).

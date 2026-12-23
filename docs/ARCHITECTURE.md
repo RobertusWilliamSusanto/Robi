@@ -1,0 +1,242 @@
+# Architecture Specification: Robi
+
+Robi is a single-process, native Rust desktop utility built directly on Win32, Direct2D, DirectWrite, DirectComposition, and WinHTTP. Zero browser engines, zero async runtimes, and zero background polling keep idle CPU at `0.0%` and release binary size below `5 MB`.
+
+Related specifications: [PRD.md](./PRD.md), [DESIGN.md](./DESIGN.md), [WINDOWS_API_SPEC.md](./WINDOWS_API_SPEC.md), [ROADMAP.md](./ROADMAP.md), and [AGENTS.md](../AGENTS.md).
+
+## 1. Component Architecture and Dependency Policy
+
+Robi separates UI orchestration, GPU rendering, module logic, and OS integrations into four layers:
+
+1. **UI Shell:** Top-level `HWND`, blocking `GetMessageW` event loop, system tray icon (`Shell_NotifyIconW`), global hotkeys (`RegisterHotKey`), event-driven fullscreen hook (`SetWinEventHook`), and spring/easing animation controller.
+2. **Render Engine:** Low-power Direct3D 11 device, Direct2D device context, DirectWrite text/layout factory, DirectComposition visual tree, and theme token resolver (Win11 Acrylic / Win10 translucent fallback).
+3. **Module Controllers:** Self-contained state machines for the 5 scoped modules: `pomodoro`, `hardware`, `brightness`, `currency`, and `ai_translate`.
+4. **Platform Services:** Native `WinHTTP` client, atomic disk storage (`config.json` and `rates_cache.json`), and Windows DPAPI secret encryption (`CryptProtectData` / `CryptUnprotectData`).
+
+### Zero-Bloat Dependency Policy
+Keep `Cargo.toml` minimal when Phase 1 begins:
+- `windows`: Official Microsoft Win32/COM bindings (strictly feature-gated per [WINDOWS_API_SPEC.md](./WINDOWS_API_SPEC.md)).
+- `serde` + `serde_json` (`features = ["raw_value"]`): Config, cache, Frankfurter v2 exact decimal parsing via `RawValue`, Gemini, and Ollama JSON serialization.
+
+Banned dependencies: `tokio`, `reqwest`, `hyper`, `rustls`, `openssl`, `winit`, `egui`, `iced`, `tauri`, `webview2-com`, and `nvml-wrapper`. Native `WinHTTP` provides TLS 1.3 through Windows Schannel, respects system proxies, and adds roughly `0 KB` to `robi.exe`.
+
+## 2. Thread Model and IPC Protocol
+
+### Main UI Thread (COM STA)
+- Runs a strict blocking message loop: `while GetMessageW(&mut msg, None, 0, 0).as_bool() { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); }`.
+- `PeekMessageW` busy loops are banned. When idle, the kernel suspends the UI thread with `0.0%` CPU usage.
+- Owns the main `HWND` (`WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`), the decoupled owned popup `HWND` hosting `EDIT` (shown only on Tab 4/5), Direct2D/DirectComposition resources, all `SetTimer` handles, and `SetWinEventHook` callbacks.
+- Never performs HTTP requests, WMI calls, DDC/CI writes, PDH queries, or process snapshots synchronously.
+
+### On-Demand Worker Threads
+- Spawned with `std::thread::spawn` strictly on user intent or visible-tab demand.
+- Every worker receives a shared cancellation flag (`Arc<AtomicBool>`) and a monotonically increasing request `generation: u64` so stale responses are dropped cleanly after tab switches or `Disabled` mode entry.
+- **Brightness worker (COM MTA):** Single reusable worker spawned when the Brightness tab opens and torn down on collapse (or after 30 seconds idle). Parks on an `std::sync::mpsc::Receiver` (`0.0%` CPU) so repeated debounced slider commits reuse the initialized `ROOT\WMI` connection without paying COM setup latency on each drag.
+- **Hardware worker:** Active strictly while `Expanded` and the Hardware tab is visible. Wakes on `IDT_HW_POLL` (1x/second) to run snapshot collection off the UI thread, posts results back, and releases `PdhCloseQuery` immediately upon exit.
+- **Currency & AI/Translate workers:** One-shot threads spawned on cache-miss tab open, manual Refresh, or `Enter` submit. Each thread exits immediately after posting its result.
+
+### Worker-to-UI Communication
+Workers never mutate UI state directly. They push typed `WorkerEvent` enums into a shared `Arc<Mutex<VecDeque<WorkerEvent>>>` and signal the UI thread with `PostMessageW(hwnd, WM_APP_WORKER_EVENT, 0, 0)`. The UI thread drains the queue inside `wndproc`, discards events with outdated `generation` IDs, marks `state.is_dirty = true`, and paints once.
+
+| Custom Message | Constant | Purpose |
+| --- | --- | --- |
+| `WM_APP_TRAY` | `WM_APP + 1` | Tray icon click, double-click, and context menu callback |
+| `WM_APP_WORKER_EVENT` | `WM_APP + 2` | Wake main thread to drain `VecDeque<WorkerEvent>` |
+| `WM_APP_DPI_SYNC` | `WM_APP + 3` | Deferred layout sync after monitor change or display reset |
+
+## 3. State Machine Diagram
+
+```mermaid
+stateDiagram-v2
+    [*] --> Collapsed : Startup (normal)
+    [*] --> Disabled : Startup (--sleep flag)
+
+    Collapsed --> AnimatingExpand : Pill click / Hotkey / Pomodoro alert
+    AnimatingExpand --> Expanded : Easing settled (KillTimer)
+    Expanded --> AnimatingCollapse : Esc / Outside click / Hotkey / Alert timeout
+    AnimatingCollapse --> Collapsed : Easing settled (KillTimer)
+
+    Collapsed --> FullscreenHidden : SetWinEventHook (fullscreen entered)
+    Expanded --> FullscreenHidden : SetWinEventHook (fullscreen entered)
+    AnimatingExpand --> FullscreenHidden : SetWinEventHook (fullscreen entered)
+    FullscreenHidden --> Collapsed : Foreground exited fullscreen
+
+    Collapsed --> Disabled : Tray toggle / Ctrl+Alt+Shift+R
+    Expanded --> Disabled : Tray toggle / Ctrl+Alt+Shift+R / Sleep icon
+    FullscreenHidden --> Disabled : Tray toggle / Ctrl+Alt+Shift+R
+    Disabled --> Collapsed : Tray toggle / Ctrl+Alt+Shift+R (instant wake)
+
+    state Expanded {
+        [*] --> Pomodoro
+        Pomodoro --> Hardware : Tab 2 (open PDH + start 1s poll)
+        Hardware --> Pomodoro : Tab 1 (close PDH + KillTimer)
+        Hardware --> Brightness : Tab 3 (close PDH + KillTimer)
+        Brightness --> Currency : Tab 4 (lazy cache check)
+        Currency --> TranslateAI : Tab 5 (show EDIT)
+        TranslateAI --> Pomodoro : Tab 1 (hide EDIT)
+    }
+```
+
+Transition invariant: entering `Disabled` calls `ShowWindow(SW_HIDE)`, kills `IDT_ANIMATION`, `IDT_HW_POLL`, `IDT_POMODORO_UI`, and `IDT_BRIGHTNESS_DEBOUNCE`, sets cancellation flags to `true`, and parks on `GetMessageW`.
+
+## 4. Direct2D + DirectWrite + DirectComposition Pipeline
+
+### Low-Power Adapter Selection (Hybrid-GPU Safe)
+Before creating any D3D11 device, enumerate adapters via `IDXGIFactory6::EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_MINIMUM_POWER)` so Robi binds strictly to the integrated GPU (iGPU) on hybrid laptops. If hardware creation fails (for example in an RDP session without a GPU), fall back to `D3D_DRIVER_TYPE_WARP`.
+
+### Rendering Chain
+1. `ID3D11Device` + `IDXGIDevice` (`D3D11_CREATE_DEVICE_BGRA_SUPPORT`).
+2. `ID2D1Factory1` -> `ID2D1Device` -> `ID2D1DeviceContext`.
+3. `IDWriteFactory` (shared font collection and cached `IDWriteTextFormat` objects).
+4. `IDXGISwapChain1` created with `CreateSwapChainForComposition` at the max expanded pixel dimensions (`ceil(420 * dpi_scale) x ceil(296 * dpi_scale)`), `DXGI_FORMAT_B8G8R8A8_UNORM`, `DXGI_ALPHA_MODE_PREMULTIPLIED`, `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`, `BufferCount = 2`. Never resized during animation ticks.
+5. `IDCompositionDevice` -> `IDCompositionTarget` (`CreateTargetForHwnd`) -> `IDCompositionVisual` (`SetContent(swap_chain)`) + `IDCompositionRectangleClip` (`visual.SetClip(clip)` for animated rounded bounds with zero swap-chain thrashing).
+6. Direct2D target bitmap wraps the swap chain back buffer with the active monitor DPI (`SetDpi(dpi, dpi)`).
+7. When collapse settles, `KillTimer` executes immediately and `SetWindowPos` shrinks the `HWND` bounds once to tight `180 x 28` DIP for 100% cross-process click-through safety at idle.
+
+### Dirty-Flag Drawing and Device-Lost Recovery
+- Painting runs exclusively inside `WM_PAINT` (triggered by `InvalidateRect` when `state.is_dirty == true`).
+- When collapsed and idle, Robi calls `Present(0, 0)` and `IDCompositionDevice::Commit()` zero times.
+- If `EndDraw()` or `Present()` returns `DXGI_ERROR_DEVICE_REMOVED` or `DXGI_ERROR_DEVICE_RESET`, Robi drops device-dependent brushes, bitmaps, swap chain, and D3D device, then recreates them cleanly on the next paint event without crashing.
+
+## 5. Text Input Evaluation and Decision
+
+Robi requires text editing in Currency (amount box) and Translate/AI (prompt input and DPAPI key setup). Two designs were evaluated:
+
+| Option | Pros | Cons | Decision |
+| --- | --- | --- | --- |
+| Borderless Win32 `EDIT` inside an **owned popup `HWND`** (`WS_POPUP`, owner = main `HWND`) | Avoids invisible GDI child rendering on `WS_EX_NOREDIRECTIONBITMAP`; keeps native cursor, selection, `Ctrl+C/V/A/Z`, undo, IME composition, accessibility, and `0 KB` binary overhead | Needs dark styling (`WM_CTLCOLOREDIT`), font sync on DPI change, and tight sync to input-well screen coords while Tab 4/5 is visible | **Selected** |
+| Direct child `EDIT` on `WS_EX_NOREDIRECTIONBITMAP` | Single `HWND` | GDI child renders invisibly on `WS_EX_NOREDIRECTIONBITMAP` | Rejected |
+| Custom DirectWrite + IMM32 editor | Single render surface with zero child `HWND` | High complexity for bidirectional text, IME candidate positioning, clipboard, selection math, and accessibility; bug-prone | Rejected |
+
+**Focus protocol:**
+- Main `HWND` uses `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` while collapsed (never steals focus).
+- Expanding via hotkey or explicit user click clears `WS_EX_NOACTIVATE` and calls `SetForegroundWindow(hwnd)` so local shortcuts (`Esc`, `1` to `5`, `Tab`) work reliably.
+- In `WM_ACTIVATE(WA_INACTIVE)` on the main `HWND`, inspect `HWND(lparam)` and do NOT collapse when focus moves into the owned popup `EDIT` host (or its child `EDIT`). Conversely, the popup host triggers collapse on `WA_INACTIVE` only when focus moves outside the main `HWND`.
+- Collapsing immediately restores `WS_EX_NOACTIVATE` and hides (`SW_HIDE`) the owned popup `EDIT` window.
+- Pomodoro completion auto-expand alerts keep `WS_EX_NOACTIVATE` so alerts never yank focus from active games or editors.
+
+## 6. Storage, Caching, and DPAPI Secret Schema
+
+### Directory Resolution
+1. If `robi.portable` exists next to `robi.exe`, resolve storage to `<exe_dir>\data\`.
+2. Otherwise `[ASSUMPTION]`, resolve storage to `%APPDATA%\Robi\`.
+3. Create the directory lazily on first write (zero disk writes during read-only idle launches).
+
+### Atomic File Writes
+Write JSON to `<file>.tmp`, flush to disk, and replace the target atomically via `MoveFileExW` with `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` so sudden power loss never corrupts settings or cached rates.
+
+### `config.json` Schema
+```json
+{
+  "schema_version": 1,
+  "general": {
+    "idle_style": "compact",
+    "idle_timeout_secs": 15,
+    "oled_pixel_shift": true,
+    "autostart_enabled": false,
+    "show_pomodoro_minutes_collapsed": false
+  },
+  "hotkeys": {
+    "toggle_expand": "Ctrl+Alt+Space",
+    "toggle_sleep": "Ctrl+Alt+Shift+R",
+    "quick_ask": "Ctrl+Alt+Q"
+  },
+  "pomodoro": {
+    "focus_minutes": 25,
+    "short_break_minutes": 5,
+    "long_break_minutes": 15,
+    "sound_enabled": true
+  },
+  "currency": {
+    "base": "USD",
+    "quote": "IDR",
+    "pinned_quotes": ["IDR", "EUR", "JPY"],
+    "cache_ttl_minutes": 60
+  },
+  "ai": {
+    "provider": "gemini",
+    "gemini_model": "gemini-3.5-flash-lite",
+    "encrypted_gemini_key_b64": "",
+    "ollama_endpoint": "http://localhost:11434/v1/chat/completions",
+    "ollama_model": "gemma3:4b",
+    "translate_target_lang": "English"
+  }
+}
+```
+
+### `rates_cache.json` Schema
+```json
+{
+  "schema_version": 1,
+  "fetched_at_unix": 1798012800,
+  "base": "USD",
+  "rates": [
+    { "date": "2026-12-22", "base": "USD", "quote": "IDR", "rate": "16240.00" },
+    { "date": "2026-12-22", "base": "USD", "quote": "EUR", "rate": "0.9185" },
+    { "date": "2026-12-22", "base": "USD", "quote": "JPY", "rate": "154.30" }
+  ],
+  "currencies": [
+    { "iso_code": "USD", "name": "United States Dollar" },
+    { "iso_code": "IDR", "name": "Indonesian Rupiah" }
+  ]
+}
+```
+Rates are stored as raw JSON decimal strings (parsed from Frankfurter v2 numeric tokens via exact decimal parsing) to avoid `f64` precision drift.
+
+### DPAPI Secret Lifecycle
+1. **Save key:** Pass UTF-8 API key bytes and static entropy `"Robi.GeminiKey.v1"` to `CryptProtectData` with `CRYPTPROTECT_UI_FORBIDDEN`. Base64-encode the ciphertext and store it in `encrypted_gemini_key_b64`. Zeroize the plaintext buffer immediately.
+2. **Use key:** On `Enter` submit inside Translate/AI, decode Base64, call `CryptUnprotectData` into a `DpapiBlob` RAII guard, copy into the `x-goog-api-key` WinHTTP request header, and zeroize + `LocalFree` the buffer before the HTTP response returns.
+3. **Never:** Write plaintext API keys to disk, logs, panic output, or URL query strings (`?key=...`).
+
+Note: DPAPI protects secrets against other Windows user accounts and offline file extraction, binding the ciphertext to the current user profile.
+
+## 7. Proposed `src/` Directory Layout
+
+This tree is a blueprint only. Do not create `Cargo.toml` or `src/*.rs` files during the documentation phase.
+
+```text
+src/
+  main.rs                 # WinMain entry, single-instance mutex, DPI init, GetMessageW loop
+  app.rs                  # Top-level App state, WndProc dispatch, worker event drain
+  state.rs                # AppMode enum, Tab enum, WorkerEvent, RequestId generation
+  win32/
+    mod.rs                # Shared RobiError type, HRESULT/GetLastError helpers
+    guards.rs             # RAII guards (Handle, Hwnd, GdiObj, PdhQuery, WinHttp, Dpapi, Com)
+    window.rs             # Window class, WS_EX_NOREDIRECTIONBITMAP styles, WM_DPICHANGED
+    tray.rs               # Shell_NotifyIconW icon, tooltip, context menu, balloons
+    hotkey.rs             # RegisterHotKey / UnregisterHotKey and string parser
+    fullscreen.rs         # SetWinEventHook + SHQueryUserNotificationState detector
+    hardware.rs           # GetSystemTimes, RAM, passive PDH GPU/NPU, ToolHelp, End Task
+    display.rs            # QueryDisplayConfig, WMI (ROOT\WMI), and DXVA2 DDC/CI wrapper
+    edit_ctrl.rs          # Owned popup HWND hosting dark-styled Win32 EDIT (Phase 4)
+    http_winhttp.rs       # Synchronous WinHTTP HTTPS/HTTP GET/POST with timeouts
+    dpapi.rs              # CryptProtectData / CryptUnprotectData + Base64 helper
+    audio.rs              # Lightweight PlaySoundW (SND_ALIAS | SND_ASYNC | SND_NODEFAULT)
+    autostart.rs          # Non-admin HKCU\...\Run registry helper with OwnedHkey
+  render/
+    mod.rs                # Renderer struct, dirty-flag Present/Commit, device-lost rebuild
+    dcomp.rs              # D3D11 low-power adapter + DXGI swap chain + DirectComposition
+    eyes.rs               # Robi Eyes state machine, 200ms blink curve, Direct2D draw
+    dwrite.rs             # Font family fallback, tnum features, text layout cache
+    theme.rs              # RtlGetVersion check, Win11 Acrylic vs Win10 color tokens
+    animation.rs          # Cubic-out easing, SetTimer / mandatory KillTimer cutoff
+    views/
+      mod.rs              # Shared widget primitives (DipRect, draw_text, tabular layout)
+      collapsed.rs        # Collapsed pill and OLED hairline renderer
+      pomodoro.rs         # Tab 1 layout and hit-testing
+      hardware.rs         # Tab 2 metric cards and Top 5 process rows
+      brightness.rs       # Tab 3 monitor badge, slider, preset chips
+      currency.rs         # Tab 4 converter controls, multi-quote strip, date footer
+      ai_translate.rs     # Tab 5 mode toggle, response view, error banners
+  modules/
+    mod.rs                # Module lifecycle trait hooks (on_enter_tab, on_exit_tab, on_sleep)
+    pomodoro.rs           # Instant-based state machine, sleep/resume math
+    hardware.rs           # GetSystemTimes, GlobalMemoryStatusEx, PDH GPU, ToolHelp, End Task
+    brightness.rs         # QueryDisplayConfig detector, WMI MTA worker, DXVA2 DDC/CI
+    currency.rs           # Frankfurter v2 client, decimal math, TTL cache check
+    ai_translate.rs       # Gemini Free Tier & Ollama, 3-layer quota & anti-trap guardrails
+  storage/
+    mod.rs                # Portable vs %APPDATA% path resolver, atomic MoveFileExW writer
+    config.rs             # config.json serde schema, validation, defaults
+    rates_cache.rs        # rates_cache.json serde schema, TTL evaluation
+```

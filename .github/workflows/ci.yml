@@ -1,0 +1,92 @@
+name: CI and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Format check
+        run: cargo fmt --check
+
+      - name: Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Unit tests
+        run: cargo test
+
+      - name: Release build
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Binary size gate (< 5 MB)
+        shell: pwsh
+        run: |
+          $exe = Get-Item "target\x86_64-pc-windows-msvc\release\robi.exe"
+          Write-Host "robi.exe size: $($exe.Length) bytes"
+          if ($exe.Length -ge 5242880) {
+            throw "robi.exe exceeded 5 MB limit ($($exe.Length) bytes)"
+          }
+
+      - name: Static CRT check (no VCRUNTIME140 / MSVCP140)
+        shell: pwsh
+        run: |
+          $exe = "target\x86_64-pc-windows-msvc\release\robi.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vc = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dumpbin = Get-ChildItem -Path "$vc\VC\Tools\MSVC" -Filter dumpbin.exe -Recurse | Where-Object { $_.FullName -match 'Hostx64\\x64' } | Select-Object -First 1
+          if (-not $dumpbin) { throw "dumpbin.exe not found" }
+          $deps = & $dumpbin.FullName /dependents $exe | Out-String
+          Write-Host $deps
+          if ($deps -match 'VCRUNTIME140|MSVCP140') {
+            throw "Found dynamic MSVC runtime dependency in robi.exe"
+          }
+
+      - name: Generate SHA-256 checksum
+        shell: pwsh
+        run: |
+          Copy-Item "target\x86_64-pc-windows-msvc\release\robi.exe" "robi.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 "robi.exe").Hash.ToLower()
+          "$hash  robi.exe" | Set-Content -Path "robi-x86_64-windows-sha256.txt" -Encoding ascii
+          Get-Content "robi-x86_64-windows-sha256.txt"
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: robi-x86_64-windows
+          path: |
+            robi.exe
+            robi-x86_64-windows-sha256.txt
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: robi-x86_64-windows
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          gh release create "$env:GITHUB_REF_NAME" robi.exe robi-x86_64-windows-sha256.txt --generate-notes --title "Robi $env:GITHUB_REF_NAME"

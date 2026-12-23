@@ -1,0 +1,44 @@
+# Rust build artifacts (keep Cargo.lock committed for reproducible binary builds)
+/target/
+**/*.rs.bk
+*.pdb
+
+# Robi local runtime, portable mode, and secrets
+/data/
+robi.portable
+config.json
+rates_cache.json
+*.tmp
+*.bak
+*.log
+.env
+.env.*
+*.key
+
+# Stray compiled binaries / manual build outputs (keep assets/robi.ico tracked)
+/*.exe
+*.res
+*.obj
+robi-*-sha256.txt
+
+# Windows profiling & OS junk
+energy-report.html
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+.DS_Store
+
+# Python helper script cache (scripts/generate_ico.py)
+__pycache__/
+*.py[cod]
+.venv/
+
+# Local IDE & AI agent state (keep AGENTS.md tracked)
+.vscode/
+.idea/
+*.swp
+*.swo
+.claude/
+.cursor/
+.windsurf/
+.gemini/
