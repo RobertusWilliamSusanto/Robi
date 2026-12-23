@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
 };
 
-use crate::modules::ai_translate::{AiMode, AI_STUDIO_URL};
+use crate::modules::ai_translate::{AiMode, StatusTone, AI_STUDIO_URL};
 use crate::modules::currency::now_unix_secs;
 use crate::modules::pomodoro::{now_utc_secs, PomodoroEyeCue};
 use crate::modules::{UiNotifier, WorkerEventQueue};
@@ -726,8 +726,7 @@ impl App {
         match action {
             AiAction::Mode(m) => {
                 self.state.ai.mode = m;
-                self.state.ai.status_msg = None;
-                self.state.ai.is_rate_limited = false;
+                self.state.ai.clear_status();
                 self.sync_edit_popup(true);
             }
             AiAction::CycleLang => {
@@ -737,7 +736,7 @@ impl App {
             }
             AiAction::ToggleSettings => {
                 self.state.ai.settings_open = !self.state.ai.settings_open;
-                self.state.ai.status_msg = None;
+                self.state.ai.clear_status();
                 if !self.state.ai.settings_open {
                     // Wipe any unsaved key text immediately when cancelling settings.
                     self.edit_popup.set_text("");
@@ -750,8 +749,7 @@ impl App {
                 if !self.state.ai.response_text.is_empty()
                     && copy_text_to_clipboard(self.hwnd, &self.state.ai.response_text)
                 {
-                    self.state.ai.status_msg = Some("Copied.".to_string());
-                    self.state.ai.is_rate_limited = false;
+                    self.state.ai.set_status(StatusTone::Success, "Copied.");
                 }
             }
             AiAction::OpenAiStudio => {
@@ -815,19 +813,20 @@ impl App {
     }
 
     fn save_key_from_edit(&mut self) {
-        let raw = self.edit_popup.text();
+        let mut raw = self.edit_popup.text();
         self.edit_popup.set_text("");
         let dir = self.state.storage_dir.clone();
-        match self
+        let res = self
             .state
             .ai
-            .save_api_key(&raw, &dir, &mut self.state.config)
-        {
+            .save_api_key(&raw, &dir, &mut self.state.config);
+        crate::win32::dpapi::volatile_zeroize_string(&mut raw);
+        match res {
             Ok(()) => {
                 self.sync_edit_popup(true);
             }
             Err(msg) => {
-                self.state.ai.status_msg = Some(msg);
+                self.state.ai.set_status(StatusTone::Error, msg);
             }
         }
     }

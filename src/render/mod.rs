@@ -471,8 +471,9 @@ impl Renderer {
             ctx.BeginDraw();
             ctx.Clear(Some(&rgba(0, 0, 0, 0.0)));
 
-            // Unified anti-aliased dark glass pill/card (Win10 + Win11).
-            self.brush.SetColor(&rgba(16, 16, 20, 0.90));
+            // Unified anti-aliased dark glass pill/card (0.92 collapsed, 0.95 expanded for legibility).
+            let bg_alpha = 0.92 + 0.03 * frame.content_opacity.clamp(0.0, 1.0);
+            self.brush.SetColor(&rgba(16, 16, 20, bg_alpha));
             ctx.FillRoundedRectangle(&outer.to_rounded(frame.radius_dip), &self.brush);
 
             // Crisp 1px specular border.

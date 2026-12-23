@@ -4,7 +4,7 @@ use windows::Win32::Graphics::Direct2D::{
 use windows::Win32::Graphics::DirectWrite::IDWriteTextFormat;
 
 use super::{draw_text, rgba, DipRect};
-use crate::modules::ai_translate::{AiMode, AiProvider, AiTranslateState};
+use crate::modules::ai_translate::{AiMode, AiProvider, AiTranslateState, StatusTone};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AiAction {
@@ -279,9 +279,11 @@ pub unsafe fn draw(
         tab_fmt,
     );
 
-    // Clipped scrollable response pane.
-    brush.SetColor(&rgba(255, 255, 255, 0.05 * alpha));
+    // Crisp dark well with subtle border so response text stays legible over bright apps.
+    brush.SetColor(&rgba(24, 24, 30, 0.96 * alpha));
     ctx.FillRoundedRectangle(&zones.response_pane.to_rounded(10.0), brush);
+    brush.SetColor(&rgba(255, 255, 255, 0.08 * alpha));
+    ctx.DrawRoundedRectangle(&zones.response_pane.to_rounded(10.0), brush, 1.0, None);
 
     let clip_rect = zones.response_pane.to_d2d();
     ctx.PushAxisAlignedClip(&clip_rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
@@ -334,30 +336,59 @@ pub unsafe fn draw(
         );
     }
 
-    // Inline status / 429 banner footer.
+    // Inline status banner colored by semantic StatusTone.
     if let Some(msg) = &state.status_msg {
         let banner = DipRect::new(20.0, 258.0, 380.0, 24.0);
-        let color = if state.is_rate_limited {
-            rgba(0xEA, 0xB3, 0x08, alpha)
-        } else {
-            rgba(0xEF, 0x44, 0x44, alpha)
-        };
-        let bg = if state.is_rate_limited {
-            rgba(0xEA, 0xB3, 0x08, 0.14 * alpha)
-        } else {
-            rgba(0xEF, 0x44, 0x44, 0.14 * alpha)
-        };
-        brush.SetColor(&bg);
-        ctx.FillRoundedRectangle(&banner.to_rounded(7.0), brush);
-        brush.SetColor(&color);
-        draw_text(
+        draw_status_banner(
             ctx,
             brush,
-            msg,
-            DipRect::new(28.0, 260.0, 364.0, 20.0),
             caption_fmt,
+            banner,
+            msg,
+            state.status_tone,
+            alpha,
         );
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_status_banner(
+    ctx: &ID2D1DeviceContext,
+    brush: &ID2D1SolidColorBrush,
+    caption_fmt: &IDWriteTextFormat,
+    rect: DipRect,
+    msg: &str,
+    tone: StatusTone,
+    alpha: f32,
+) {
+    let (text_color, bg_color) = match tone {
+        StatusTone::Success => (
+            rgba(0x22, 0xC5, 0x5E, alpha),
+            rgba(0x22, 0xC5, 0x5E, 0.14 * alpha),
+        ),
+        StatusTone::Warning => (
+            rgba(0xEA, 0xB3, 0x08, alpha),
+            rgba(0xEA, 0xB3, 0x08, 0.14 * alpha),
+        ),
+        StatusTone::Error => (
+            rgba(0xEF, 0x44, 0x44, alpha),
+            rgba(0xEF, 0x44, 0x44, 0.14 * alpha),
+        ),
+        StatusTone::Info => (
+            rgba(0xA8, 0xA8, 0xB3, alpha),
+            rgba(255, 255, 255, 0.08 * alpha),
+        ),
+    };
+    brush.SetColor(&bg_color);
+    ctx.FillRoundedRectangle(&rect.to_rounded(7.0), brush);
+    brush.SetColor(&text_color);
+    draw_text(
+        ctx,
+        brush,
+        msg,
+        DipRect::new(rect.left + 8.0, rect.top + 2.0, rect.width() - 16.0, 20.0),
+        caption_fmt,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -442,13 +473,15 @@ unsafe fn draw_onboarding(
     );
 
     if let Some(msg) = &state.status_msg {
-        brush.SetColor(&rgba(0xEA, 0xB3, 0x08, alpha));
-        draw_text(
+        let banner = DipRect::new(20.0, 250.0, 380.0, 24.0);
+        draw_status_banner(
             ctx,
             brush,
-            msg,
-            DipRect::new(20.0, 252.0, 380.0, 20.0),
             caption_fmt,
+            banner,
+            msg,
+            state.status_tone,
+            alpha,
         );
     }
 }
@@ -551,13 +584,15 @@ unsafe fn draw_settings(
     );
 
     if let Some(msg) = &state.status_msg {
-        brush.SetColor(&rgba(0xEA, 0xB3, 0x08, alpha));
-        draw_text(
+        let banner = DipRect::new(20.0, 212.0, 380.0, 24.0);
+        draw_status_banner(
             ctx,
             brush,
-            msg,
-            DipRect::new(20.0, 212.0, 380.0, 22.0),
             caption_fmt,
+            banner,
+            msg,
+            state.status_tone,
+            alpha,
         );
     }
 }

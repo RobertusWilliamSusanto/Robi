@@ -37,13 +37,17 @@ pub fn atomic_write_json<T: Serialize>(path: &Path, value: &T) -> Result<(), Str
     let tmp_path = path.with_extension("json.tmp");
     let bytes = serde_json::to_vec_pretty(value).map_err(|e| format!("JSON encode failed: {e}"))?;
 
-    {
+    let write_res = (|| -> Result<(), String> {
         let mut f = File::create(&tmp_path).map_err(|e| format!("Create temp failed: {e}"))?;
         f.write_all(&bytes)
             .map_err(|e| format!("Write temp failed: {e}"))?;
         f.sync_all()
             .map_err(|e| format!("Flush temp failed: {e}"))?;
+        drop(f);
+        atomic_replace_file(&tmp_path, path).map_err(|e| e.to_string())
+    })();
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
     }
-
-    atomic_replace_file(&tmp_path, path).map_err(|e| e.to_string())
+    write_res
 }

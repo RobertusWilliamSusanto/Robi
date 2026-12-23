@@ -198,4 +198,28 @@ mod tests {
 
         let _ = fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn config_serialization_stores_only_encrypted_key() {
+        let tmp = std::env::temp_dir().join("robi_config_dpapi_test");
+        let _ = fs::remove_dir_all(&tmp);
+        let dummy = b"AQ.DUMMY_TEST_KEY_NOT_REAL";
+        let encrypted = crate::win32::dpapi::protect_secret_b64(dummy).unwrap();
+
+        let mut cfg = AppConfig::default();
+        cfg.ai.encrypted_gemini_key_b64 = encrypted;
+        save(&tmp, &cfg).unwrap();
+
+        let raw_json = fs::read_to_string(config_path(&tmp)).unwrap();
+        assert!(!raw_json.contains("AQ.DUMMY_TEST_KEY_NOT_REAL"));
+        assert!(!raw_json.contains("DUMMY_TEST_KEY"));
+
+        let val: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+        let stored = val["ai"]["encrypted_gemini_key_b64"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(!stored.is_empty());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

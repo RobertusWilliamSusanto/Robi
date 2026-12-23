@@ -8,7 +8,7 @@ Related specifications: [PRD.md](./PRD.md), [ARCHITECTURE.md](./ARCHITECTURE.md)
 
 Robi renders smooth, anti-aliased rounded dark glass directly via Direct2D and DirectComposition on both Windows 10 (2004+, build 19041+) and Windows 11 x64. OS version detection (`RtlGetVersion`) selects font fallbacks only.
 
-- **Unified material surface:** Premultiplied-alpha DirectComposition visual filled with `rgba(16, 16, 20, 0.90)` and edged with a `1px` specular inner stroke `rgba(255, 255, 255, 0.14)` at `14 DIP` (collapsed) or `18 DIP` (expanded) corner radius.
+- **Unified material surface:** Premultiplied-alpha DirectComposition visual filled with `rgba(16, 16, 20, 0.92)` (collapsed) or `rgba(16, 16, 20, 0.95)` (expanded) and edged with a `1px` specular inner stroke `rgba(255, 255, 255, 0.14)` at `14 DIP` (collapsed) or `18 DIP` (expanded) corner radius.
 - **No DWM backdrop or region conflicts:** Robi does NOT apply `SetWindowRgn`, `DWMSBT_TRANSIENTWINDOW`, or `DWMWCP_ROUND`. Those APIs produce aliased corners or clash with custom 14/18 DIP pill geometry. Direct2D anti-aliasing produces identical crisp edges across Windows 10 and Windows 11 with zero idle recomposition passes.
 
 ## 2. OLED-Safe Idle Mode
@@ -27,7 +27,7 @@ Text contrast targets at least `4.5:1` against `#121216` (normal UI text) and `3
 
 | Token | Value | Usage |
 | --- | --- | --- |
-| `surface.pill` | `rgba(16, 16, 20, 0.90)` | Unified Win10/Win11 collapsed pill and expanded card fill |
+| `surface.pill` | `rgba(16, 16, 20, 0.92)` / `0.95` | Collapsed pill (`0.92`) and expanded card (`0.95`) fill |
 | `surface.pill_dim` | `#0E0E11` | OLED-dimmed collapsed pill |
 | `surface.well` | `rgba(255, 255, 255, 0.06)` | Metric cards, input wells, segmented toggles |
 | `surface.hover` | `rgba(255, 255, 255, 0.10)` | Button and tab hover highlight |

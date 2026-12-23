@@ -51,7 +51,7 @@ pub enum WorkerEvent {
     AiResponse {
         generation: u64,
         result: Result<String, String>,
-        rate_limited: bool,
+        status_tone: ai_translate::StatusTone,
     },
     RadiosSnapshot {
         generation: u64,

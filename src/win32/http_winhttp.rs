@@ -173,21 +173,20 @@ pub fn http_request(
     .ok_or_else(|| "Unable to open HTTP request.".to_string())?;
 
     for &(k, v) in headers {
-        let line = format!("{k}: {v}");
+        let mut line = format!("{k}: {v}");
         let mut line_w: Vec<u16> = line.encode_utf16().collect();
+        super::dpapi::volatile_zeroize_string(&mut line);
         // SAFETY: Valid UTF-16 header slice attached to live request handle.
-        let _ = unsafe {
+        let add_res = unsafe {
             WinHttpAddRequestHeaders(
                 request.raw(),
                 &line_w,
                 WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
             )
         };
-        // Clear header copy promptly in case it carries an API key.
-        for ch in &mut line_w {
-            // SAFETY: Volatile zero prevents optimizer from eliding secret wipe.
-            unsafe { std::ptr::write_volatile(ch, 0) };
-        }
+        // Clear UTF-16 header copy unconditionally before checking the WinHTTP result.
+        super::dpapi::volatile_zeroize_u16(&mut line_w);
+        add_res.map_err(|_| "Unable to attach HTTP header.".to_string())?;
     }
 
     if cancel.load(Ordering::Acquire) {

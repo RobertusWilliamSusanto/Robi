@@ -289,10 +289,14 @@ impl EditPopup {
         let mut buf = vec![0u16; len as usize + 1];
         // SAFETY: buf capacity matches len + 1.
         let read = unsafe { GetWindowTextW(self.edit, &mut buf) };
-        if read <= 0 {
-            return String::new();
-        }
-        String::from_utf16_lossy(&buf[..read as usize])
+        let out = if read > 0 {
+            String::from_utf16_lossy(&buf[..read as usize])
+        } else {
+            String::new()
+        };
+        // Wipe temporary UTF-16 buffer promptly so masked API keys do not linger on the heap.
+        super::dpapi::volatile_zeroize_u16(&mut buf);
+        out
     }
 
     pub fn set_text(&self, text: &str) {

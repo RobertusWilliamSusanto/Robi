@@ -42,12 +42,19 @@ pub fn protect_secret_b64(plaintext: &[u8]) -> Result<String, RobiError> {
 }
 
 pub fn unprotect_secret_b64(b64: &str) -> Result<DpapiBlob, RobiError> {
+    unprotect_secret_b64_with_entropy(b64, DPAPI_ENTROPY)
+}
+
+fn unprotect_secret_b64_with_entropy(b64: &str, entropy: &[u8]) -> Result<DpapiBlob, RobiError> {
     let mut raw = base64_decode(b64).map_err(|_| RobiError::Init("Invalid encrypted key data"))?;
+    if raw.is_empty() {
+        return Err(RobiError::Init("Empty encrypted key data"));
+    }
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: raw.len() as u32,
         pbData: raw.as_mut_ptr(),
     };
-    let mut entropy_bytes = DPAPI_ENTROPY.to_vec();
+    let mut entropy_bytes = entropy.to_vec();
     let entropy_blob = CRYPT_INTEGER_BLOB {
         cbData: entropy_bytes.len() as u32,
         pbData: entropy_bytes.as_mut_ptr(),
@@ -55,7 +62,7 @@ pub fn unprotect_secret_b64(b64: &str) -> Result<DpapiBlob, RobiError> {
     let mut out_blob = CRYPT_INTEGER_BLOB::default();
 
     // SAFETY: Blobs reference valid buffers; output is immediately wrapped in DpapiBlob.
-    unsafe {
+    let res = unsafe {
         CryptUnprotectData(
             &in_blob,
             None,
@@ -65,8 +72,10 @@ pub fn unprotect_secret_b64(b64: &str) -> Result<DpapiBlob, RobiError> {
             CRYPTPROTECT_UI_FORBIDDEN,
             &mut out_blob,
         )
-    }
-    .map_err(|e| RobiError::from_hr("CryptUnprotectData", e))?;
+    };
+    volatile_zeroize(&mut raw);
+    volatile_zeroize(&mut entropy_bytes);
+    res.map_err(|e| RobiError::from_hr("CryptUnprotectData", e))?;
 
     Ok(DpapiBlob::from_raw(
         out_blob.pbData,
@@ -80,6 +89,21 @@ pub fn volatile_zeroize(buf: &mut [u8]) {
         unsafe { std::ptr::write_volatile(b, 0) };
     }
     std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn volatile_zeroize_u16(buf: &mut [u16]) {
+    for ch in buf {
+        // SAFETY: Volatile store prevents compiler dead-store elimination.
+        unsafe { std::ptr::write_volatile(ch, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn volatile_zeroize_string(s: &mut String) {
+    // SAFETY: Filling underlying bytes with ASCII NUL (0x00) always preserves valid UTF-8.
+    let bytes = unsafe { s.as_bytes_mut() };
+    volatile_zeroize(bytes);
+    s.clear();
 }
 
 const B64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -171,12 +195,48 @@ mod tests {
 
     #[test]
     fn dpapi_round_trip_hides_plaintext() {
-        let fake_secret = b"AQ.unit_test_dummy_key_not_real";
+        let fake_secret = b"AQ.DUMMY_TEST_KEY_NOT_REAL";
         let encrypted = protect_secret_b64(fake_secret).unwrap();
         assert!(!encrypted.is_empty());
-        assert!(!encrypted.contains("unit_test_dummy"));
+        assert!(!encrypted.contains("AQ."));
+        assert!(!encrypted.contains("DUMMY_TEST_KEY"));
+
+        let raw = base64_decode(&encrypted).unwrap();
+        assert!(!raw.windows(3).any(|w| w == b"AQ."));
+        assert!(!raw
+            .windows(b"DUMMY_TEST_KEY".len())
+            .any(|w| w == b"DUMMY_TEST_KEY"));
 
         let decrypted = unprotect_secret_b64(&encrypted).unwrap();
         assert_eq!(decrypted.as_bytes(), fake_secret);
+    }
+
+    #[test]
+    fn dpapi_rejects_one_bit_tamper() {
+        let fake_secret = b"AQ.DUMMY_TEST_KEY_NOT_REAL";
+        let encrypted = protect_secret_b64(fake_secret).unwrap();
+        let mut raw = base64_decode(&encrypted).unwrap();
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0x01;
+        let tampered = base64_encode(&raw);
+        assert!(unprotect_secret_b64(&tampered).is_err());
+    }
+
+    #[test]
+    fn dpapi_rejects_malformed_and_truncated_inputs() {
+        assert!(unprotect_secret_b64("").is_err());
+        assert!(unprotect_secret_b64("   ").is_err());
+        assert!(unprotect_secret_b64("not!base64").is_err());
+
+        let encrypted = protect_secret_b64(b"AQ.DUMMY_TEST_KEY_NOT_REAL").unwrap();
+        let raw = base64_decode(&encrypted).unwrap();
+        let truncated = base64_encode(&raw[..raw.len() / 2]);
+        assert!(unprotect_secret_b64(&truncated).is_err());
+    }
+
+    #[test]
+    fn dpapi_rejects_entropy_mismatch() {
+        let encrypted = protect_secret_b64(b"AQ.DUMMY_TEST_KEY_NOT_REAL").unwrap();
+        assert!(unprotect_secret_b64_with_entropy(&encrypted, b"Robi.WrongEntropy.v1").is_err());
     }
 }
