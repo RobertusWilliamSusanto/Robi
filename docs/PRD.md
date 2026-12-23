@@ -34,7 +34,7 @@ Robi explicitly rejects the following technologies and features:
 ## 3. Defaults Tagged as `[ASSUMPTION]`
 
 All subjective defaults are marked below so the docs remain unambiguous and implementation-ready:
-- `[ASSUMPTION]` Default collapsed appearance: compact floating pill (`180 x 28` DIP, centered at top edge `y = 6` DIP) with an optional OLED-safe idle mode (`120 x 3` DIP hairline after 15 seconds idle, or auto-hide).
+- `[ASSUMPTION]` Default collapsed appearance: two-stage compact pill (`56 x 28` DIP icon-only idle showing centered Robi Eyes, widening on hover to `180 x 28` DIP `"Robi"` peek; optional OLED hairline `120 x 3` DIP or `auto_hide`).
 - `[ASSUMPTION]` Default configuration directory: `%APPDATA%\Robi\`. Creating an empty `robi.portable` marker file next to `robi.exe` switches storage to `./data/` automatically.
 - `[ASSUMPTION]` Default currency pair: `USD -> IDR`, with quick multi-quotes `IDR`, `EUR`, and `JPY`.
 - `[ASSUMPTION]` Default Pomodoro badge while collapsed: icon dot + completion-only wake timer (`0` repaints while collapsed). Optional user setting enables a 1x/minute remaining-minutes label on the pill.
@@ -49,7 +49,7 @@ Robi occupies exactly one of four runtime states (detailed diagram in [ARCHITECT
 | --- | --- | --- | --- | --- |
 | `Disabled` | Hidden (`SW_HIDE`) | Zero active timers; pending workers cancelled; process parked on `GetMessageW` | Tray toggle or `Ctrl+Alt+Shift+R` | Tray toggle or `Ctrl+Alt+Shift+R` restores prior visibility |
 | `Fullscreen-Hidden` | Hidden (`SW_HIDE`) | UI animation and Hardware sampling stopped; Pomodoro completion timer remains armed | `SetWinEventHook` detects fullscreen app, game, or video | Foreground exits fullscreen or display config changes |
-| `Collapsed` | Top-center pill (`180 x 28` DIP or OLED idle state) | Zero UI pollers; only optional single Pomodoro completion timer | Startup, `Esc`, click outside, close button, or auto-collapse after alert | Pill click, `Ctrl+Alt+Space`, `Ctrl+Alt+Q`, or Pomodoro completion alert |
+| `Collapsed` | Icon-only pill (`56 x 28` DIP), hover-peek (`180 x 28` DIP), or OLED idle state | Zero UI pollers; only one-shot eye/idle timers or single Pomodoro completion timer | Startup, `Esc`, click outside, close button, or auto-collapse after alert | Pill click, `Ctrl+Alt+Space`, `Ctrl+Alt+Q`, or Pomodoro completion alert |
 | `Expanded` | Card (`420 x 296` DIP) with 5 module tabs | Only the active tab's timer or on-demand worker runs | Pill click or hotkey | `Esc`, click outside (when not pinned), collapse button, or `Ctrl+Alt+Space` |
 
 In `Disabled` state, Robi keeps its tray icon and global hotkey registered so wake-up happens instantly without restarting the process.
@@ -70,13 +70,12 @@ In `Disabled` state, Robi keeps its tray icon and global hotkey registered so wa
 - **Critical battery rule:** Sampling (`GetSystemTimes`, `GlobalMemoryStatusEx`, PDH queries, `CreateToolhelp32Snapshot`) starts strictly when the Hardware tab becomes visible in `Expanded` state. Switching to another tab, collapsing, hiding for fullscreen, or entering `Disabled` immediately kills `IDT_HW_POLL` and closes the PDH query handle (`PdhCloseQuery`).
 - **Critical hybrid-GPU rule:** GPU monitoring uses passive Windows PDH counters only (`\GPU Engine(*)\Utilization Percentage`) with mandatory 2-sample warm-up, dynamic `PDH_MORE_DATA` buffer resizing, and safe per-LUID/per-engine aggregation (never blindly summing past `100%`). Robi never initializes NVML or opens a D3D/DXGI handle against a sleeping dGPU.
 
-### 5.3 Display Brightness Control
-- **Dual-backend slider:** Single horizontal slider (`0` to `100%`) plus numeric percentage badge and active backend label (`WMI` or `DDC`).
-- **Internal laptop panels:** Controlled via Windows WMI (`root\WMI`, `WmiMonitorBrightness` and `WmiMonitorBrightnessMethods::WmiSetBrightness`), because laptop eDP/LVDS panels do not expose DDC/CI.
-- **External monitors:** Controlled via Win32 DDC/CI (`dxva2.dll`: `GetNumberOfPhysicalMonitorsFromHMONITOR`, `GetPhysicalMonitorsFromHMONITOR`, `GetMonitorBrightness`, `SetMonitorBrightness`).
-- **Monitor detection:** Automatically detects the monitor containing the Robi pill (`MonitorFromWindow` + `QueryDisplayConfig`). Users on multi-monitor setups can switch target monitors with a compact cycle selector.
-- **Debounce and responsiveness:** Slider drag events debounce for `65 ms` (within the 50 to 80 ms budget) before dispatching to an on-demand background worker thread. Slow WMI or DDC/CI calls never stall Direct2D UI rendering.
-- **Graceful unsupported state:** Monitors that disable DDC/CI in their OSD or run over virtual/RDP sessions disable the slider and display an inline message (for example: "DDC/CI unavailable on this display. Enable DDC/CI in monitor OSD.").
+### 5.3 Quick Control Center (Tab 3)
+- **3x2 tile grid:** Wi-Fi (split toggle via WinRT `Radio` + `ms-settings:network-wifi`, best-effort SSID with silent fallback when Location Services are off), Bluetooth (split toggle + `ms-settings:bluetooth`, best-effort connected device name), Airplane (`ms-settings:network-airplanemode`), Energy Saver (live status from `SystemStatusFlag` + `ms-settings:batterysaver`), Accessibility (`ms-settings:easeofaccess`), and Studio Effects (`ms-settings:camera`).
+- **Dual-backend brightness slider:** Internal laptop panels use `ROOT\WMI` (`WmiMonitorBrightness` / `WmiSetBrightness`); external monitors use DXVA2 DDC/CI, debounced (`65 ms`) off the UI thread with multi-monitor cycle support.
+- **Volume slider + mute + mixer:** Default render endpoint controlled via Core Audio `IAudioEndpointVolume` on a dedicated MTA worker thread. Optional `IAudioEndpointVolumeCallback` and `IMMNotificationClient` listeners stay registered strictly while Tab 3 is visible (`0` idle callbacks).
+- **Footer:** Battery `%` readout (`GetSystemPowerStatus`, hidden if no battery) or transient inline notice, plus Settings gear (`ms-settings:`).
+- **Allowlisted settings URIs:** All `ms-settings:` launches pass an exact-string allowlist; zero undocumented APIs (`RMApi.dll`, `PowerSetActiveOverlayScheme`, raw KS drivers) and zero Admin elevation.
 
 ### 5.4 On-Demand Currency Converter (`$0`, No API Key)
 - **Data source:** Frankfurter API v2 (`https://api.frankfurter.dev/v2`) only. Requires no API key, no account, and no credit card.
@@ -121,7 +120,7 @@ If a hotkey conflicts with another application at startup, Robi logs a non-fatal
 | Shortcut | Action | Context |
 | --- | --- | --- |
 | `Esc` | Collapse pill and release focus | Always when expanded |
-| `1` to `5` | Switch tab (1 Pomodoro, 2 Hardware, 3 Brightness, 4 Currency, 5 Translate/AI) | Only when `EDIT` input does not hold focus |
+| `1` to `5` | Switch tab (1 Pomodoro, 2 Hardware, 3 Quick Controls, 4 Currency, 5 Translate/AI) | Only when `EDIT` input does not hold focus |
 | `Enter` | Submit query or recalculate amount | Translate/AI and Currency inputs |
 | `Ctrl+C` / `Ctrl+V` / `Ctrl+A` / `Ctrl+Z` | Native clipboard and undo | Inside Win32 `EDIT` control |
 | `Tab` / `Shift+Tab` | Move focus across interactive controls | Always when expanded |

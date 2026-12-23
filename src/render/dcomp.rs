@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 
-use super::animation::{EXPANDED_H_DIP, EXPANDED_W_DIP};
+use super::animation::{SWAP_H_DIP, SWAP_W_DIP};
 use crate::win32::RobiError;
 
 pub struct DCompPipeline {
@@ -77,9 +77,9 @@ impl DCompPipeline {
             unsafe { DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED) }
                 .map_err(|e| RobiError::from_hr("DWriteCreateFactory", e))?;
 
-        // Fixed max expanded swap-chain size avoids ResizeBuffers thrashing during animations.
-        let swap_w_px = (EXPANDED_W_DIP * dpi_scale).ceil().max(1.0) as u32;
-        let swap_h_px = (EXPANDED_H_DIP * dpi_scale).ceil().max(1.0) as u32;
+        // Fixed swap-chain size with overshoot padding avoids ResizeBuffers thrashing or border clipping.
+        let swap_w_px = (SWAP_W_DIP * dpi_scale).ceil().max(1.0) as u32;
+        let swap_h_px = (SWAP_H_DIP * dpi_scale).ceil().max(1.0) as u32;
 
         // SAFETY: Creating DXGI factory2 with default flags.
         let dxgi_factory: IDXGIFactory2 =
@@ -173,8 +173,8 @@ impl DCompPipeline {
     }
 
     pub fn resize_for_dpi(&mut self, dpi_scale: f32) -> Result<(), RobiError> {
-        let new_w = (EXPANDED_W_DIP * dpi_scale).ceil().max(1.0) as u32;
-        let new_h = (EXPANDED_H_DIP * dpi_scale).ceil().max(1.0) as u32;
+        let new_w = (SWAP_W_DIP * dpi_scale).ceil().max(1.0) as u32;
+        let new_h = (SWAP_H_DIP * dpi_scale).ceil().max(1.0) as u32;
         if new_w == self.swap_w_px && new_h == self.swap_h_px {
             let dpi = 96.0 * dpi_scale;
             // SAFETY: Setting DPI on our active UI-thread device context.

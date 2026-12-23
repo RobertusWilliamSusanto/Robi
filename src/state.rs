@@ -5,12 +5,13 @@ use crate::modules::brightness::BrightnessState;
 use crate::modules::currency::CurrencyState;
 use crate::modules::hardware::HardwareState;
 use crate::modules::pomodoro::PomodoroState;
+use crate::modules::quick_controls::QuickControlsState;
 use crate::render::eyes::{CollapsedVisualState, IdleStyle, PixelShift};
 use crate::render::views::ai_translate::AiAction;
-use crate::render::views::brightness::BrightnessAction;
 use crate::render::views::currency::CurrencyAction;
 use crate::render::views::hardware::HardwareAction;
 use crate::render::views::pomodoro::PomodoroAction;
+use crate::render::views::quick_controls::QuickAction;
 use crate::storage::config::{self, AppConfig};
 use crate::storage::default_storage_dir;
 use crate::win32::autostart;
@@ -30,19 +31,19 @@ pub enum AppMode {
 pub enum Tab {
     Focus = 0,
     Hardware = 1,
-    Bright = 2,
+    Quick = 2,
     Fx = 3,
     Ask = 4,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Focus, Tab::Hardware, Tab::Bright, Tab::Fx, Tab::Ask];
+    pub const ALL: [Tab; 5] = [Tab::Focus, Tab::Hardware, Tab::Quick, Tab::Fx, Tab::Ask];
 
     pub fn from_digit(d: u8) -> Option<Self> {
         match d {
             1 => Some(Self::Focus),
             2 => Some(Self::Hardware),
-            3 => Some(Self::Bright),
+            3 => Some(Self::Quick),
             4 => Some(Self::Fx),
             5 => Some(Self::Ask),
             _ => None,
@@ -53,7 +54,7 @@ impl Tab {
         match self {
             Self::Focus => "Focus",
             Self::Hardware => "Hardware",
-            Self::Bright => "Bright",
+            Self::Quick => "Quick",
             Self::Fx => "FX",
             Self::Ask => "Ask",
         }
@@ -77,7 +78,7 @@ pub enum HoverTarget {
     CollapseBtn,
     Pomodoro(PomodoroAction),
     Hardware(HardwareAction),
-    Brightness(BrightnessAction),
+    Quick(QuickAction),
     Currency(CurrencyAction),
     Ai(AiAction),
 }
@@ -99,6 +100,7 @@ pub struct AppState {
     pub pomodoro: PomodoroState,
     pub hardware: HardwareState,
     pub brightness: BrightnessState,
+    pub quick: QuickControlsState,
     pub currency: CurrencyState,
     pub ai: AiTranslateState,
 }
@@ -127,6 +129,7 @@ impl AppState {
             pomodoro: PomodoroState::default(),
             hardware: HardwareState::default(),
             brightness: BrightnessState::default(),
+            quick: QuickControlsState::default(),
             currency,
             ai,
         }

@@ -1,4 +1,5 @@
 pub mod audio;
+pub mod audio_ctrl;
 pub mod autostart;
 pub mod display;
 pub mod dpapi;
@@ -8,6 +9,7 @@ pub mod guards;
 pub mod hardware;
 pub mod hotkey;
 pub mod http_winhttp;
+pub mod radios;
 pub mod tray;
 pub mod window;
 

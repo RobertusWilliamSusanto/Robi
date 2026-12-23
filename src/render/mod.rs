@@ -22,16 +22,16 @@ use windows::Win32::Graphics::DirectWrite::{
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 
 use self::animation::{
-    AnimFrame, AUTOHIDE_HOTZONE_H_DIP, AUTOHIDE_HOTZONE_W_DIP, EXPANDED_W_DIP, HAIRLINE_H_DIP,
-    HAIRLINE_R_DIP, HAIRLINE_W_DIP,
+    AnimFrame, AUTOHIDE_HOTZONE_H_DIP, AUTOHIDE_HOTZONE_W_DIP, COLLAPSED_IDLE_W_DIP,
+    EXPANDED_W_DIP, HAIRLINE_H_DIP, HAIRLINE_R_DIP, HAIRLINE_W_DIP, HOVER_PEEK_W_DIP,
 };
 use self::dcomp::DCompPipeline;
-use self::eyes::{CollapsedVisualState, EyeVisual};
+use self::eyes::{CollapsedVisualState, EyeVisual, EYE_GAP_DIP, EYE_W_DIP};
 use self::views::ai_translate::AiHitZones;
-use self::views::brightness::BrightnessHitZones;
 use self::views::currency::CurrencyHitZones;
 use self::views::hardware::HardwareHitZones;
 use self::views::pomodoro::PomodoroHitZones;
+use self::views::quick_controls::QuickHitZones;
 use self::views::{draw_text, rgba, DipRect};
 use crate::state::{AppMode, AppState, HoverTarget, Tab};
 use crate::win32::{wide_null, RobiError};
@@ -42,7 +42,7 @@ pub struct ExpandedHitZones {
     pub collapse_btn: DipRect,
     pub pomodoro: PomodoroHitZones,
     pub hardware: HardwareHitZones,
-    pub brightness: BrightnessHitZones,
+    pub quick: QuickHitZones,
     pub currency: CurrencyHitZones,
     pub ai: AiHitZones,
 }
@@ -62,7 +62,7 @@ impl ExpandedHitZones {
                 DipRect::new(x + tab_w + tab_gap, top, 70.0, h),
             ),
             (
-                Tab::Bright,
+                Tab::Quick,
                 DipRect::new(
                     {
                         x += tab_w + tab_gap + 70.0 + tab_gap;
@@ -86,7 +86,7 @@ impl ExpandedHitZones {
             collapse_btn,
             pomodoro: PomodoroHitZones::compute(),
             hardware: HardwareHitZones::compute(),
-            brightness: BrightnessHitZones::compute(),
+            quick: QuickHitZones::compute(),
             currency: CurrencyHitZones::compute(),
             ai: AiHitZones::compute(),
         }
@@ -121,10 +121,10 @@ impl ExpandedHitZones {
                     return HoverTarget::Hardware(a);
                 }
             }
-            Tab::Bright => {
+            Tab::Quick => {
                 let can_cycle = state.brightness.monitors.len() > 1;
-                if let Some(a) = self.brightness.hit_test(x_dip, y_dip, can_cycle) {
-                    return HoverTarget::Brightness(a);
+                if let Some(a) = self.quick.hit_test(x_dip, y_dip, can_cycle) {
+                    return HoverTarget::Quick(a);
                 }
             }
             Tab::Fx => {
@@ -360,14 +360,16 @@ impl Renderer {
         &mut self,
         state: &AppState,
         frame: AnimFrame,
+        win_w_dip: f32,
+        win_h_dip: f32,
         eye_visual: Option<EyeVisual>,
         now: Instant,
     ) -> Result<(), RobiError> {
-        if let Err(err) = self.draw_inner(state, frame, eye_visual, now) {
+        if let Err(err) = self.draw_inner(state, frame, win_w_dip, win_h_dip, eye_visual, now) {
             if matches!(err, RobiError::HResult { code, .. } if code == DXGI_ERROR_DEVICE_REMOVED.0 || code == DXGI_ERROR_DEVICE_RESET.0)
             {
                 *self = Self::new(self.hwnd, self.dpi_scale)?;
-                return self.draw_inner(state, frame, eye_visual, now);
+                return self.draw_inner(state, frame, win_w_dip, win_h_dip, eye_visual, now);
             }
             return Err(err);
         }
@@ -378,6 +380,8 @@ impl Renderer {
         &self,
         state: &AppState,
         frame: AnimFrame,
+        win_w_dip: f32,
+        _win_h_dip: f32,
         eye_visual: Option<EyeVisual>,
         now: Instant,
     ) -> Result<(), RobiError> {
@@ -443,12 +447,9 @@ impl Renderer {
             return Ok(());
         }
 
-        // Position pill at (0, 0) when settled Collapsed (matching shrunk HWND); centered otherwise.
-        let left_dip = if state.mode == AppMode::Collapsed {
-            0.0
-        } else {
-            (EXPANDED_W_DIP - frame.width_dip) * 0.5
-        };
+        // Center pill horizontally inside the active HWND width (with room for spring overshoot).
+        let left_dip = ((win_w_dip - frame.width_dip) * 0.5).max(0.0);
+        let card_origin_x = ((win_w_dip - EXPANDED_W_DIP) * 0.5).max(0.0);
         let outer = DipRect::new(left_dip, 0.0, frame.width_dip, frame.height_dip);
         let stroke_rect = DipRect::new(
             left_dip + 0.5,
@@ -486,13 +487,21 @@ impl Renderer {
             if frame.content_opacity < 0.05 {
                 let fade = (1.0 - frame.content_opacity / 0.05).clamp(0.0, 1.0);
                 self.draw_collapsed_contents(
+                    state,
                     outer,
                     state.hover == HoverTarget::CollapsedPill,
                     eye_visual,
                     fade,
+                    frame.peek_label_opacity,
+                    now,
                 );
             } else {
+                // Shift expanded layout smoothly into the centered card origin inside 444x316 morph HWND.
+                let tx = windows_numerics_translation(card_origin_x, 0.0);
+                ctx.SetTransform(&tx);
                 self.draw_expanded_contents(state, now, frame.content_opacity);
+                let ident = windows_numerics_translation(0.0, 0.0);
+                ctx.SetTransform(&ident);
             }
 
             if let Err(e) = ctx.EndDraw(None, None) {
@@ -509,17 +518,36 @@ impl Renderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_collapsed_contents(
         &self,
+        state: &AppState,
         pill: DipRect,
         hovered: bool,
         eye_visual: Option<EyeVisual>,
         opacity: f32,
+        peek_label_opacity: f32,
+        now: Instant,
     ) {
         let ctx = &self.pipeline.d2d_context;
         let cy = (pill.top + pill.bottom) * 0.5;
+        let cluster_w = EYE_W_DIP * 2.0 + EYE_GAP_DIP;
 
-        // Robi Eyes (15x8 DIP cluster on left side; suppressed in hairline/auto_hide).
+        let show_pomo_badge = state.config.general.show_pomodoro_minutes_collapsed
+            && state.pomodoro.is_running()
+            && peek_label_opacity < 0.05;
+
+        // Smoothly glide Robi Eyes from centered (56 DIP idle) to left edge (180 DIP hover peek).
+        let t_wide = ((pill.width() - COLLAPSED_IDLE_W_DIP)
+            / (HOVER_PEEK_W_DIP - COLLAPSED_IDLE_W_DIP))
+            .clamp(0.0, 1.0);
+        let centered_left = pill.left + (pill.width() - cluster_w) * 0.5;
+        let eye_left = if show_pomo_badge {
+            pill.left + 12.0
+        } else {
+            centered_left + (pill.left + 14.0 - centered_left) * t_wide
+        };
+
         if let Some(vis) = eye_visual {
             eyes::draw_eyes(
                 ctx,
@@ -527,50 +555,64 @@ impl Renderer {
                 &self.brush,
                 &self.round_stroke,
                 vis,
-                pill.left + 14.0,
+                eye_left,
                 cy,
                 opacity,
             );
         }
 
-        // Centered wordmark balanced around 15 DIP eye cluster and right chevron.
-        let text_color = if hovered {
-            rgba(244, 244, 246, opacity)
-        } else {
-            rgba(196, 196, 206, opacity)
-        };
-        self.brush.SetColor(&text_color);
-        let label_rect = DipRect::new(pill.left + 32.0, pill.top, pill.width() - 56.0, 28.0);
-        draw_text(ctx, &self.brush, "Robi", label_rect, &self.formats.wordmark);
+        if show_pomo_badge {
+            let mins = state.pomodoro.remaining_secs(now).div_ceil(60);
+            self.brush.SetColor(&rgba(244, 244, 246, opacity));
+            draw_text(
+                ctx,
+                &self.brush,
+                &format!("{mins}m"),
+                DipRect::new(eye_left + cluster_w + 6.0, pill.top, 42.0, 28.0),
+                &self.formats.caption,
+            );
+        }
 
-        // Minimal downward chevron indicating expand affordance.
-        let cx = pill.right - 15.0;
-        let chev_color = if hovered {
-            rgba(244, 244, 246, opacity)
-        } else {
-            rgba(130, 130, 142, opacity)
-        };
-        self.brush.SetColor(&chev_color);
-        ctx.DrawLine(
-            Vector2 {
-                x: cx - 3.5,
-                y: cy - 1.5,
-            },
-            Vector2 { x: cx, y: cy + 2.0 },
-            &self.brush,
-            1.4,
-            &self.round_stroke,
-        );
-        ctx.DrawLine(
-            Vector2 { x: cx, y: cy + 2.0 },
-            Vector2 {
-                x: cx + 3.5,
-                y: cy - 1.5,
-            },
-            &self.brush,
-            1.4,
-            &self.round_stroke,
-        );
+        // Staggered hover-peek reveal: "Robi" wordmark + chevron appear only once pill widens past 110 DIP.
+        if peek_label_opacity > 0.01 {
+            let label_alpha = (opacity * peek_label_opacity).clamp(0.0, 1.0);
+            let text_color = if hovered {
+                rgba(244, 244, 246, label_alpha)
+            } else {
+                rgba(196, 196, 206, label_alpha)
+            };
+            self.brush.SetColor(&text_color);
+            let label_rect = DipRect::new(pill.left + 32.0, pill.top, pill.width() - 56.0, 28.0);
+            draw_text(ctx, &self.brush, "Robi", label_rect, &self.formats.wordmark);
+
+            let cx = pill.right - 15.0;
+            let chev_color = if hovered {
+                rgba(244, 244, 246, label_alpha)
+            } else {
+                rgba(130, 130, 142, label_alpha)
+            };
+            self.brush.SetColor(&chev_color);
+            ctx.DrawLine(
+                Vector2 {
+                    x: cx - 3.5,
+                    y: cy - 1.5,
+                },
+                Vector2 { x: cx, y: cy + 2.0 },
+                &self.brush,
+                1.4,
+                &self.round_stroke,
+            );
+            ctx.DrawLine(
+                Vector2 { x: cx, y: cy + 2.0 },
+                Vector2 {
+                    x: cx + 3.5,
+                    y: cy - 1.5,
+                },
+                &self.brush,
+                1.4,
+                &self.round_stroke,
+            );
+        }
     }
 
     unsafe fn draw_expanded_contents(&self, state: &AppState, now: Instant, alpha: f32) {
@@ -693,22 +735,24 @@ impl Renderer {
                     alpha,
                 );
             }
-            Tab::Bright => {
+            Tab::Quick => {
                 let hov = match state.hover {
-                    HoverTarget::Brightness(a) => Some(a),
+                    HoverTarget::Quick(a) => Some(a),
                     _ => None,
                 };
-                views::brightness::draw(
+                views::quick_controls::draw(
                     ctx,
                     &self.pipeline.dwrite_factory,
                     &self.formats.typography_tnum,
                     &self.brush,
-                    &self.formats.heading,
-                    &self.formats.body,
+                    &self.round_stroke,
                     &self.formats.tab,
+                    &self.formats.body,
+                    &self.formats.caption,
                     &self.formats.caption_center,
+                    &state.quick,
                     &state.brightness,
-                    &self.hit_zones.brightness,
+                    &self.hit_zones.quick,
                     hov,
                     alpha,
                 );
@@ -754,7 +798,7 @@ impl Renderer {
         }
 
         if !state.hotkey_conflicts.is_empty()
-            && !matches!(state.active_tab, Tab::Focus | Tab::Bright)
+            && !matches!(state.active_tab, Tab::Focus | Tab::Quick)
         {
             self.brush.SetColor(&rgba(234, 179, 8, alpha));
             let warn = format!("Hotkey conflict: {}", state.hotkey_conflicts);
@@ -766,6 +810,17 @@ impl Renderer {
                 &self.formats.caption,
             );
         }
+    }
+}
+
+fn windows_numerics_translation(x: f32, y: f32) -> windows::Foundation::Numerics::Matrix3x2 {
+    windows::Foundation::Numerics::Matrix3x2 {
+        m11: 1.0,
+        m12: 0.0,
+        m21: 0.0,
+        m22: 1.0,
+        m31: x,
+        m32: y,
     }
 }
 

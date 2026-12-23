@@ -50,6 +50,7 @@ pub const IDT_ALERT_AUTOCOLLAPSE: usize = 6;
 pub const IDT_BRIGHTNESS_DEBOUNCE: usize = 7;
 pub const IDT_HW_POLL: usize = 8;
 pub const IDT_IDLE_STYLE: usize = 9;
+pub const IDT_HOVER_LEAVE: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonitorLayout {
@@ -225,9 +226,46 @@ pub fn copy_text_to_clipboard(hwnd: HWND, text: &str) -> bool {
     ok
 }
 
-/// Launches an external browser URL strictly allowing `https://` targets.
+/// Exact-string allowlist for Windows Settings URIs.
+pub fn is_allowed_settings_uri(uri: &str) -> bool {
+    matches!(
+        uri,
+        "ms-settings:"
+            | "ms-settings:network-wifi"
+            | "ms-settings:bluetooth"
+            | "ms-settings:network-airplanemode"
+            | "ms-settings:batterysaver"
+            | "ms-settings:easeofaccess"
+            | "ms-settings:camera"
+            | "ms-settings:apps-volume"
+            | "ms-settings:sound"
+    )
+}
+
+/// Launches an allowlisted `ms-settings:` URI via ShellExecuteW.
+pub fn open_settings_uri(uri: &str) -> bool {
+    if !is_allowed_settings_uri(uri) {
+        return false;
+    }
+    let op = wide_null("open");
+    let target = wide_null(uri);
+    // SAFETY: ShellExecuteW receives an exact-allowlisted null-terminated ms-settings: URI.
+    let res = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(target.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    (res.0 as isize) > 32
+}
+
+/// Launches an external browser URL strictly allowing `https://` targets without control chars.
 pub fn open_external_url(url: &str) -> bool {
-    if !url.starts_with("https://") {
+    if !url.starts_with("https://") || url.chars().any(char::is_control) {
         return false;
     }
     let op = wide_null("open");
@@ -455,5 +493,37 @@ mod tests {
         assert_eq!(r2.bottom - r2.top, 42);
         assert_eq!(r2.top, 49);
         assert_eq!(r2.left, 1920 + (1920 - 270) / 2);
+    }
+
+    #[test]
+    fn settings_uri_allowlist_is_exact() {
+        let allowed = [
+            "ms-settings:",
+            "ms-settings:network-wifi",
+            "ms-settings:bluetooth",
+            "ms-settings:network-airplanemode",
+            "ms-settings:batterysaver",
+            "ms-settings:easeofaccess",
+            "ms-settings:camera",
+            "ms-settings:apps-volume",
+            "ms-settings:sound",
+        ];
+        for uri in allowed {
+            assert!(is_allowed_settings_uri(uri), "expected allowed: {uri}");
+        }
+        let rejected = [
+            "",
+            "ms-settings:network-wifi&foo=1",
+            "ms-settings:network-wifi\n",
+            "ms-settings:privacy",
+            "cmd.exe",
+            "javascript:alert(1)",
+            "http://example.com",
+            "https://example.com",
+            "ms-settings:sound ",
+        ];
+        for uri in rejected {
+            assert!(!is_allowed_settings_uri(uri), "expected rejected: {uri}");
+        }
     }
 }

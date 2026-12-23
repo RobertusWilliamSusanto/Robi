@@ -8,11 +8,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetWindowRect, KillTimer, PostQuitMessage, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, HTCLIENT, PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE,
-    WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY,
-    WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+    SetTimer, SetWindowPos, ShowWindow, HTCLIENT, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
+    PBT_APMRESUMESUSPEND, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
+    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
 };
 
 use crate::modules::ai_translate::{AiMode, AI_STUDIO_URL};
@@ -20,19 +20,21 @@ use crate::modules::currency::now_unix_secs;
 use crate::modules::pomodoro::{now_utc_secs, PomodoroEyeCue};
 use crate::modules::{UiNotifier, WorkerEventQueue};
 use crate::render::animation::{
-    AnimFrame, MorphAnim, AUTOHIDE_HOTZONE_H_DIP, AUTOHIDE_HOTZONE_W_DIP, AUTOHIDE_TOP_DIP,
-    COLLAPSED_H_DIP, COLLAPSED_TOP_DIP, COLLAPSED_W_DIP, EXPANDED_H_DIP, EXPANDED_TOP_DIP,
-    EXPANDED_W_DIP, HAIRLINE_H_DIP, HAIRLINE_TOP_DIP, HAIRLINE_W_DIP,
+    AnimFrame, AnimKind, MorphAnim, ANIM_TICK_MS, AUTOHIDE_HOTZONE_H_DIP, AUTOHIDE_HOTZONE_W_DIP,
+    AUTOHIDE_TOP_DIP, COLLAPSED_H_DIP, COLLAPSED_IDLE_W_DIP, COLLAPSED_POMO_W_DIP,
+    COLLAPSED_TOP_DIP, EXPANDED_H_DIP, EXPANDED_TOP_DIP, EXPANDED_W_DIP, HAIRLINE_H_DIP,
+    HAIRLINE_TOP_DIP, HAIRLINE_W_DIP, HOVER_LEAVE_DEBOUNCE_MS, HOVER_PEEK_WIN_W_DIP,
+    HOVER_PEEK_W_DIP, SWAP_H_DIP, SWAP_W_DIP,
 };
 use crate::render::eyes::{
     oled_idle_target, should_arm_oled_idle, CollapsedVisualState, EyeController, EyeTimerOps,
     IdleStyle, EYE_BLINK_DELAY_MS, EYE_SLEEP_DELAY_MS,
 };
 use crate::render::views::ai_translate::AiAction;
-use crate::render::views::brightness::BrightnessAction;
 use crate::render::views::currency::CurrencyAction;
 use crate::render::views::hardware::HardwareAction;
 use crate::render::views::pomodoro::PomodoroAction;
+use crate::render::views::quick_controls::QuickAction;
 use crate::render::views::DipRect;
 use crate::render::Renderer;
 use crate::state::{AppMode, AppState, HoverTarget, Tab};
@@ -47,18 +49,27 @@ use crate::win32::tray::{
     IDM_TOGGLE_AUTOSTART, IDM_TOGGLE_EXPAND, IDM_TOGGLE_SLEEP,
 };
 use crate::win32::window::{
-    animations_enabled, capture_mouse, compute_pill_rect, compute_pill_rect_shifted,
-    copy_text_to_clipboard, monitor_bounds_for_window, open_external_url, release_mouse,
+    animations_enabled, capture_mouse, compute_pill_rect_shifted, copy_text_to_clipboard,
+    monitor_bounds_for_window, open_external_url, open_settings_uri, release_mouse,
     set_no_activate, IDT_ALERT_AUTOCOLLAPSE, IDT_ANIMATION, IDT_BRIGHTNESS_DEBOUNCE,
-    IDT_EYE_BLINK_DELAY, IDT_EYE_SLEEP, IDT_HW_POLL, IDT_IDLE_STYLE, IDT_POMODORO_UI,
-    IDT_POMODORO_WAKE, WM_APP_EDIT_CHANGED, WM_APP_EDIT_ESCAPE, WM_APP_EDIT_FOCUS_LOST,
-    WM_APP_EDIT_SUBMIT, WM_APP_FULLSCREEN_CHECK, WM_APP_TRAY, WM_APP_WORKER_EVENT,
+    IDT_EYE_BLINK_DELAY, IDT_EYE_SLEEP, IDT_HOVER_LEAVE, IDT_HW_POLL, IDT_IDLE_STYLE,
+    IDT_POMODORO_UI, IDT_POMODORO_WAKE, WM_APP_EDIT_CHANGED, WM_APP_EDIT_ESCAPE,
+    WM_APP_EDIT_FOCUS_LOST, WM_APP_EDIT_SUBMIT, WM_APP_FULLSCREEN_CHECK, WM_APP_TRAY,
+    WM_APP_WORKER_EVENT,
 };
 use crate::win32::RobiError;
 
 const BRIGHTNESS_DEBOUNCE_MS: u32 = 65;
 const ALERT_AUTOCOLLAPSE_MS: u32 = 8_000;
 const USER_TIMER_MAX_MS: u64 = 0x7FFF_FFFF;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CollapsedPeekState {
+    Idle,
+    Expanding,
+    Peeking,
+    Shrinking,
+}
 
 pub struct App {
     hwnd: HWND,
@@ -73,6 +84,9 @@ pub struct App {
     worker_queue: WorkerEventQueue,
     tracking_mouse: bool,
     collapsed_hovered: bool,
+    peek_state: CollapsedPeekState,
+    current_win_w_dip: f32,
+    current_win_h_dip: f32,
     focus_edit_on_settle: bool,
     last_eye_cue: PomodoroEyeCue,
     taskbar_created_msg: u32,
@@ -103,6 +117,9 @@ impl App {
             worker_queue: WorkerEventQueue::default(),
             tracking_mouse: false,
             collapsed_hovered: false,
+            peek_state: CollapsedPeekState::Idle,
+            current_win_w_dip: COLLAPSED_IDLE_W_DIP,
+            current_win_h_dip: COLLAPSED_H_DIP,
             focus_edit_on_settle: false,
             last_eye_cue: PomodoroEyeCue::None,
             taskbar_created_msg,
@@ -143,6 +160,18 @@ impl App {
             }
             WM_MOUSELEAVE => {
                 self.tracking_mouse = false;
+                if self.state.mode == AppMode::Collapsed
+                    && matches!(
+                        self.peek_state,
+                        CollapsedPeekState::Expanding | CollapsedPeekState::Peeking
+                    )
+                {
+                    self.collapsed_hovered = false;
+                    let _ = self.state.set_hover(HoverTarget::None);
+                    // Anti-flicker 120ms one-shot debounce before shrinking back to 56 DIP.
+                    self.arm_hover_leave_timer();
+                    return LRESULT(0);
+                }
                 let was_collapsed_hover = self.collapsed_hovered;
                 self.collapsed_hovered = false;
                 let dirty = self.state.set_hover(HoverTarget::None);
@@ -172,30 +201,36 @@ impl App {
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
-                if self.state.mode == AppMode::Expanded && self.state.active_tab == Tab::Bright {
+                if self.state.mode == AppMode::Expanded && self.state.active_tab == Tab::Quick {
                     let (x, y) = unpack_dip_coords(lparam, self.state.layout.dpi_scale);
                     let can_cycle = self.state.brightness.monitors.len() > 1;
-                    if self
-                        .renderer
-                        .hit_zones()
-                        .brightness
-                        .hit_test(x, y, can_cycle)
-                        == Some(BrightnessAction::Slider)
-                    {
-                        let pct = self.renderer.hit_zones().brightness.pct_from_x(x);
-                        self.state.brightness.dragging = true;
-                        capture_mouse(self.hwnd);
-                        if self.state.brightness.set_slider_live(pct) {
-                            self.arm_brightness_debounce();
-                            self.paint_now();
+                    match self.renderer.hit_zones().quick.hit_test(x, y, can_cycle) {
+                        Some(QuickAction::BrightnessSlider) => {
+                            let pct = self.renderer.hit_zones().quick.brightness_pct_from_x(x);
+                            self.state.brightness.dragging = true;
+                            capture_mouse(self.hwnd);
+                            if self.state.brightness.set_slider_live(pct) {
+                                self.arm_brightness_debounce();
+                                self.paint_now();
+                            }
                         }
+                        Some(QuickAction::VolumeSlider) => {
+                            let pct = self.renderer.hit_zones().quick.volume_pct_from_x(x);
+                            self.state.quick.volume_dragging = true;
+                            capture_mouse(self.hwnd);
+                            if self.state.quick.set_volume_live(pct) {
+                                self.paint_now();
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
-                if self.state.brightness.dragging {
+                if self.state.brightness.dragging || self.state.quick.volume_dragging {
                     self.state.brightness.dragging = false;
+                    self.state.quick.volume_dragging = false;
                     release_mouse();
                     self.paint_now();
                     return LRESULT(0);
@@ -205,8 +240,9 @@ impl App {
                 LRESULT(0)
             }
             WM_CAPTURECHANGED => {
-                if self.state.brightness.dragging {
+                if self.state.brightness.dragging || self.state.quick.volume_dragging {
                     self.state.brightness.dragging = false;
+                    self.state.quick.volume_dragging = false;
                     self.paint_now();
                 }
                 LRESULT(0)
@@ -268,6 +304,12 @@ impl App {
                 let ev = wparam.0 as u32;
                 if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
                     self.on_system_resume();
+                } else if ev == PBT_APMPOWERSTATUSCHANGE
+                    && self.state.mode == AppMode::Expanded
+                    && self.state.active_tab == Tab::Quick
+                {
+                    self.state.quick.refresh_power_status();
+                    self.paint_now();
                 }
                 LRESULT(1)
             }
@@ -275,9 +317,11 @@ impl App {
                 let now = Instant::now();
                 let mut repaint = false;
                 for event in self.worker_queue.drain() {
-                    if self.state.brightness.apply_event(event.clone()) {
+                    if self.state.brightness.apply_event(event.clone())
+                        || self.state.quick.apply_event(event.clone())
+                    {
                         if self.state.mode == AppMode::Expanded
-                            && self.state.active_tab == Tab::Bright
+                            && self.state.active_tab == Tab::Quick
                         {
                             repaint = true;
                         }
@@ -352,6 +396,7 @@ impl App {
                 self.edit_popup.hide();
                 self.kill_all_timers();
                 self.state.brightness.close_tab();
+                self.state.quick.close_tab();
                 self.state.hardware.close_tab();
                 self.state.currency.cancel_inflight();
                 self.state.ai.cancel_inflight();
@@ -416,8 +461,15 @@ impl App {
             IDT_BRIGHTNESS_DEBOUNCE => {
                 self.kill_timer(IDT_BRIGHTNESS_DEBOUNCE);
                 self.state.brightness.flush_debounced();
-                if self.state.mode == AppMode::Expanded && self.state.active_tab == Tab::Bright {
+                if self.state.mode == AppMode::Expanded && self.state.active_tab == Tab::Quick {
                     self.paint_now();
+                }
+            }
+            IDT_HOVER_LEAVE => {
+                // Strictly one-shot anti-flicker debounce: kill immediately on first tick.
+                self.kill_timer(IDT_HOVER_LEAVE);
+                if self.state.mode == AppMode::Collapsed && !self.collapsed_hovered {
+                    self.start_peek_shrink(now);
                 }
             }
             IDT_HW_POLL => {
@@ -448,36 +500,67 @@ impl App {
 
     fn on_mouse_move(&mut self, x: f32, y: f32) {
         if self.state.brightness.dragging {
-            let pct = self.renderer.hit_zones().brightness.pct_from_x(x);
+            let pct = self.renderer.hit_zones().quick.brightness_pct_from_x(x);
             if self.state.brightness.set_slider_live(pct) {
                 self.arm_brightness_debounce();
                 self.paint_now();
             }
             return;
         }
-
-        let now = Instant::now();
-        let hit = match self.state.mode {
-            AppMode::Collapsed => HoverTarget::CollapsedPill,
-            AppMode::Expanded => self.renderer.hit_zones().hit_test(&self.state, x, y),
-            _ => HoverTarget::None,
-        };
-
-        if self.state.mode == AppMode::Collapsed && !self.collapsed_hovered {
-            self.kill_timer(IDT_IDLE_STYLE);
-            if self.state.collapsed_visual != CollapsedVisualState::Compact {
-                self.enter_collapsed_visual(CollapsedVisualState::Compact);
+        if self.state.quick.volume_dragging {
+            let pct = self.renderer.hit_zones().quick.volume_pct_from_x(x);
+            if self.state.quick.set_volume_live(pct) {
+                self.paint_now();
             }
-            self.collapsed_hovered = true;
-            let cue = self.state.pomodoro.eye_cue(now);
-            let ops = self
-                .eyes
-                .on_hover_enter(now, animations_enabled(), IdleStyle::Compact, cue);
-            let _ = self.state.set_hover(hit);
-            self.apply_eye_ops(ops);
             return;
         }
 
+        let now = Instant::now();
+        if self.state.mode == AppMode::Collapsed {
+            // Direct geometric pill-rect check avoids flicker inside 196 DIP morph margins.
+            let inside_live_pill = if self.state.collapsed_visual != CollapsedVisualState::Compact {
+                true
+            } else {
+                let live_w = self.current_frame().width_dip;
+                let live_left = ((self.current_win_w_dip - live_w) * 0.5).max(0.0);
+                x >= live_left && x <= live_left + live_w
+            };
+
+            if inside_live_pill {
+                self.kill_timer(IDT_HOVER_LEAVE);
+                self.kill_timer(IDT_IDLE_STYLE);
+                if self.state.collapsed_visual != CollapsedVisualState::Compact {
+                    self.enter_collapsed_visual(CollapsedVisualState::Compact);
+                }
+                let entering = !self.collapsed_hovered;
+                self.collapsed_hovered = true;
+                let _ = self.state.set_hover(HoverTarget::CollapsedPill);
+                if entering || self.peek_state == CollapsedPeekState::Shrinking {
+                    let cue = self.state.pomodoro.eye_cue(now);
+                    let ops = self.eyes.on_hover_enter(
+                        now,
+                        animations_enabled(),
+                        IdleStyle::Compact,
+                        cue,
+                    );
+                    self.start_peek_expand(now);
+                    self.apply_eye_ops(ops);
+                }
+            } else if matches!(
+                self.peek_state,
+                CollapsedPeekState::Expanding | CollapsedPeekState::Peeking
+            ) {
+                self.collapsed_hovered = false;
+                let _ = self.state.set_hover(HoverTarget::None);
+                self.arm_hover_leave_timer();
+            }
+            return;
+        }
+
+        let hit = match self.state.mode {
+            AppMode::Expanded => self.renderer.hit_zones().hit_test(&self.state, x, y),
+            _ => HoverTarget::None,
+        };
         if self.state.set_hover(hit) {
             self.paint_now();
         }
@@ -494,7 +577,7 @@ impl App {
                     HoverTarget::CollapseBtn => self.collapse(),
                     HoverTarget::Pomodoro(action) => self.on_pomodoro_action(action),
                     HoverTarget::Hardware(action) => self.on_hardware_action(action),
-                    HoverTarget::Brightness(action) => self.on_brightness_action(action),
+                    HoverTarget::Quick(action) => self.on_quick_action(action),
                     HoverTarget::Currency(action) => self.on_currency_action(action),
                     HoverTarget::Ai(action) => self.on_ai_action(action),
                     _ => {}
@@ -531,9 +614,10 @@ impl App {
         if !self.state.set_tab(next) {
             return;
         }
-        if prev == Tab::Bright {
+        if prev == Tab::Quick {
             self.kill_timer(IDT_BRIGHTNESS_DEBOUNCE);
             self.state.brightness.close_tab();
+            self.state.quick.close_tab();
         }
         if prev == Tab::Hardware {
             self.stop_hardware_poll();
@@ -541,10 +625,14 @@ impl App {
         if prev == Tab::Focus {
             self.kill_timer(IDT_POMODORO_UI);
         }
-        if next == Tab::Bright {
+        if next == Tab::Quick {
+            let notifier = UiNotifier(self.hwnd.0 as isize);
             self.state
                 .brightness
-                .open_tab(UiNotifier(self.hwnd.0 as isize), self.worker_queue.clone());
+                .open_tab(notifier, self.worker_queue.clone());
+            self.state
+                .quick
+                .open_tab(notifier, self.worker_queue.clone());
         }
         if next == Tab::Hardware {
             self.start_hardware_poll();
@@ -809,20 +897,66 @@ impl App {
         self.state.hardware.close_tab();
     }
 
-    fn on_brightness_action(&mut self, action: BrightnessAction) {
+    fn on_quick_action(&mut self, action: QuickAction) {
+        let notifier = UiNotifier(self.hwnd.0 as isize);
         match action {
-            BrightnessAction::CycleMonitor => {
-                self.kill_timer(IDT_BRIGHTNESS_DEBOUNCE);
-                self.state.brightness.cycle_monitor();
-                self.paint_now();
-            }
-            BrightnessAction::Preset(pct) => {
-                if self.state.brightness.set_slider_live(pct) {
-                    self.arm_brightness_debounce();
+            QuickAction::ToggleWifi => {
+                if self
+                    .state
+                    .quick
+                    .toggle_wifi(notifier, self.worker_queue.clone())
+                {
                     self.paint_now();
                 }
             }
-            BrightnessAction::Slider => {}
+            QuickAction::OpenWifiSettings => {
+                let _ = open_settings_uri("ms-settings:network-wifi");
+            }
+            QuickAction::ToggleBluetooth => {
+                if self
+                    .state
+                    .quick
+                    .toggle_bluetooth(notifier, self.worker_queue.clone())
+                {
+                    self.paint_now();
+                }
+            }
+            QuickAction::OpenBluetoothSettings => {
+                let _ = open_settings_uri("ms-settings:bluetooth");
+            }
+            QuickAction::OpenAirplaneSettings => {
+                let _ = open_settings_uri("ms-settings:network-airplanemode");
+            }
+            QuickAction::OpenEnergySaverSettings => {
+                let _ = open_settings_uri("ms-settings:batterysaver");
+            }
+            QuickAction::OpenAccessibilitySettings => {
+                let _ = open_settings_uri("ms-settings:easeofaccess");
+            }
+            QuickAction::OpenStudioEffectsSettings => {
+                let _ = open_settings_uri("ms-settings:camera");
+            }
+            QuickAction::CycleMonitor => {
+                self.kill_timer(IDT_BRIGHTNESS_DEBOUNCE);
+                self.state.brightness.cycle_monitor();
+                if let Some(m) = self.state.brightness.current_monitor() {
+                    self.state.quick.status_msg =
+                        Some(format!("{} ({})", m.friendly_name, m.backend.badge()));
+                }
+                self.paint_now();
+            }
+            QuickAction::ToggleMute => {
+                self.state.quick.toggle_mute();
+            }
+            QuickAction::OpenVolumeMixer => {
+                if !open_settings_uri("ms-settings:apps-volume") {
+                    let _ = open_settings_uri("ms-settings:sound");
+                }
+            }
+            QuickAction::OpenSystemSettings => {
+                let _ = open_settings_uri("ms-settings:");
+            }
+            QuickAction::BrightnessSlider | QuickAction::VolumeSlider => {}
         }
     }
 
@@ -965,6 +1099,7 @@ impl App {
                 self.edit_popup.hide();
                 self.kill_all_timers();
                 self.state.brightness.close_tab();
+                self.state.quick.close_tab();
                 self.state.hardware.close_tab();
                 self.state.currency.cancel_inflight();
                 self.state.ai.cancel_inflight();
@@ -1025,16 +1160,128 @@ impl App {
         self.apply_eye_ops(ops);
     }
 
+    fn idle_collapsed_w(&self, now: Instant) -> f32 {
+        if self.state.config.general.show_pomodoro_minutes_collapsed
+            && self.state.pomodoro.is_running()
+        {
+            let _ = now;
+            COLLAPSED_POMO_W_DIP
+        } else {
+            COLLAPSED_IDLE_W_DIP
+        }
+    }
+
+    fn idle_collapsed_frame(&self, now: Instant) -> AnimFrame {
+        let show_pomo = self.state.config.general.show_pomodoro_minutes_collapsed
+            && self.state.pomodoro.is_running();
+        let _ = now;
+        AnimFrame::idle_collapsed(show_pomo)
+    }
+
+    fn start_peek_expand(&mut self, now: Instant) {
+        self.kill_timer(IDT_HOVER_LEAVE);
+        if !animations_enabled() {
+            self.anim = None;
+            self.peek_state = CollapsedPeekState::Peeking;
+            self.set_pill_window(
+                HOVER_PEEK_W_DIP,
+                COLLAPSED_H_DIP,
+                COLLAPSED_TOP_DIP,
+                self.state.pixel_shift_px,
+                false,
+            );
+            self.paint_frame(AnimFrame::HOVER_PEEK, now);
+            return;
+        }
+        let from = self
+            .anim
+            .as_ref()
+            .map(MorphAnim::current)
+            .unwrap_or_else(|| self.idle_collapsed_frame(now));
+        self.peek_state = CollapsedPeekState::Expanding;
+        self.set_pill_window(
+            HOVER_PEEK_WIN_W_DIP,
+            COLLAPSED_H_DIP,
+            COLLAPSED_TOP_DIP,
+            self.state.pixel_shift_px,
+            false,
+        );
+        self.anim = Some(MorphAnim::start(
+            now,
+            AnimKind::PeekExpand,
+            from,
+            AnimFrame::HOVER_PEEK,
+        ));
+        self.paint_frame(from, now);
+        self.start_animation_timer();
+    }
+
+    fn start_peek_shrink(&mut self, now: Instant) {
+        let target = self.idle_collapsed_frame(now);
+        if !animations_enabled() {
+            self.finish_peek_shrink(now);
+            return;
+        }
+        let from = self
+            .anim
+            .as_ref()
+            .map(MorphAnim::current)
+            .unwrap_or(AnimFrame::HOVER_PEEK);
+        self.peek_state = CollapsedPeekState::Shrinking;
+        self.set_pill_window(
+            HOVER_PEEK_WIN_W_DIP,
+            COLLAPSED_H_DIP,
+            COLLAPSED_TOP_DIP,
+            self.state.pixel_shift_px,
+            false,
+        );
+        self.anim = Some(MorphAnim::start(now, AnimKind::PeekShrink, from, target));
+        self.paint_frame(from, now);
+        self.start_animation_timer();
+    }
+
+    fn finish_peek_shrink(&mut self, now: Instant) {
+        let idle = self.idle_collapsed_frame(now);
+        self.anim = None;
+        self.peek_state = CollapsedPeekState::Idle;
+        self.collapsed_hovered = false;
+        let _ = self.state.set_hover(HoverTarget::None);
+        self.set_pill_window(
+            idle.width_dip,
+            COLLAPSED_H_DIP,
+            COLLAPSED_TOP_DIP,
+            self.state.pixel_shift_px,
+            false,
+        );
+        self.paint_frame(idle, now);
+        self.arm_collapsed_idle_timers(now);
+        self.stop_anim_timer_if_idle();
+    }
+
+    fn set_pill_window(
+        &mut self,
+        w_dip: f32,
+        h_dip: f32,
+        top_dip: f32,
+        shift_px: i32,
+        activate: bool,
+    ) {
+        self.current_win_w_dip = w_dip;
+        self.current_win_h_dip = h_dip;
+        let rect = compute_pill_rect_shifted(self.state.layout, w_dip, h_dip, top_dip, shift_px);
+        set_window_rect(self.hwnd, rect, activate);
+    }
+
     fn enter_collapsed_visual(&mut self, target: CollapsedVisualState) {
         let now = Instant::now();
         self.state.collapsed_visual = target;
-        let shift = if target == CollapsedVisualState::Compact {
-            self.state.pixel_shift_px
-        } else {
-            0
-        };
+        let shift = self.state.pixel_shift_px;
         let (w, h, top) = match target {
-            CollapsedVisualState::Compact => (COLLAPSED_W_DIP, COLLAPSED_H_DIP, COLLAPSED_TOP_DIP),
+            CollapsedVisualState::Compact => (
+                self.idle_collapsed_w(now),
+                COLLAPSED_H_DIP,
+                COLLAPSED_TOP_DIP,
+            ),
             CollapsedVisualState::Hairline => (HAIRLINE_W_DIP, HAIRLINE_H_DIP, HAIRLINE_TOP_DIP),
             CollapsedVisualState::AutoHidden => (
                 AUTOHIDE_HOTZONE_W_DIP,
@@ -1043,14 +1290,16 @@ impl App {
             ),
         };
         if target != CollapsedVisualState::Compact {
+            self.kill_timer(IDT_HOVER_LEAVE);
             let ops = self.eyes.cancel_all();
             self.apply_eye_ops(ops);
             self.anim = None;
+            self.peek_state = CollapsedPeekState::Idle;
             self.stop_anim_timer_if_idle();
         }
-        let rect = compute_pill_rect_shifted(self.state.layout, w, h, top, shift);
-        set_window_rect(self.hwnd, rect, false);
-        self.paint_frame(AnimFrame::COLLAPSED, now);
+        self.set_pill_window(w, h, top, shift, false);
+        let frame = self.idle_collapsed_frame(now);
+        self.paint_frame(frame, now);
     }
 
     fn expand(&mut self, tab: Option<Tab>, activate: bool, focus_edit: bool) {
@@ -1062,21 +1311,28 @@ impl App {
         self.state.hover = HoverTarget::None;
         self.state.collapsed_visual = CollapsedVisualState::Compact;
         self.collapsed_hovered = false;
+        self.peek_state = CollapsedPeekState::Idle;
         self.kill_timer(IDT_IDLE_STYLE);
+        self.kill_timer(IDT_HOVER_LEAVE);
         self.edit_popup.hide();
         let eye_ops = self.eyes.cancel_all();
         self.apply_eye_ops(eye_ops);
 
-        if prev_tab == Tab::Bright && self.state.active_tab != Tab::Bright {
+        if prev_tab == Tab::Quick && self.state.active_tab != Tab::Quick {
             self.state.brightness.close_tab();
+            self.state.quick.close_tab();
         }
         if prev_tab == Tab::Hardware && self.state.active_tab != Tab::Hardware {
             self.stop_hardware_poll();
         }
-        if self.state.active_tab == Tab::Bright {
+        if self.state.active_tab == Tab::Quick {
+            let notifier = UiNotifier(self.hwnd.0 as isize);
             self.state
                 .brightness
-                .open_tab(UiNotifier(self.hwnd.0 as isize), self.worker_queue.clone());
+                .open_tab(notifier, self.worker_queue.clone());
+            self.state
+                .quick
+                .open_tab(notifier, self.worker_queue.clone());
         }
         if self.state.active_tab == Tab::Hardware {
             self.start_hardware_poll();
@@ -1090,30 +1346,32 @@ impl App {
             );
         }
 
-        let expanded_rect = compute_pill_rect(
-            self.state.layout,
-            EXPANDED_W_DIP,
-            EXPANDED_H_DIP,
-            EXPANDED_TOP_DIP,
-        );
-        set_window_rect(self.hwnd, expanded_rect, activate);
-
         if activate {
             set_no_activate(self.hwnd, false);
-            // SAFETY: Explicit click/hotkey grants foreground focus for Esc/1-5/Tab.
-            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOW) };
-            // SAFETY: Brings expanded card to foreground so local shortcuts fire reliably.
-            let _ = unsafe { SetForegroundWindow(self.hwnd) };
         } else {
             set_no_activate(self.hwnd, true);
-            // SAFETY: Non-activating alert expand preserves active app focus.
-            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
         }
 
         if !animations_enabled() {
             self.anim = None;
             self.state.mode = AppMode::Expanded;
             self.state.mark_dirty();
+            self.set_pill_window(
+                EXPANDED_W_DIP,
+                EXPANDED_H_DIP,
+                EXPANDED_TOP_DIP,
+                0,
+                activate,
+            );
+            if activate {
+                // SAFETY: Explicit click/hotkey grants foreground focus for Esc/1-5/Tab.
+                let _ = unsafe { ShowWindow(self.hwnd, SW_SHOW) };
+                // SAFETY: Brings expanded card to foreground so local shortcuts fire reliably.
+                let _ = unsafe { SetForegroundWindow(self.hwnd) };
+            } else {
+                // SAFETY: Non-activating alert expand preserves active app focus.
+                let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+            }
             self.stop_anim_timer_if_idle();
             self.sync_pomodoro_timers(Instant::now());
             self.paint_frame(AnimFrame::EXPANDED, Instant::now());
@@ -1123,20 +1381,32 @@ impl App {
             return;
         }
 
+        let now = Instant::now();
         let from = self
             .anim
             .as_ref()
             .map(MorphAnim::current)
-            .unwrap_or(AnimFrame::COLLAPSED);
+            .unwrap_or_else(|| self.idle_collapsed_frame(now));
+        // Size HWND once to 444x316 DIP during morph so spring overshoot never clips specular border.
+        self.set_pill_window(SWAP_W_DIP, SWAP_H_DIP, EXPANDED_TOP_DIP, 0, activate);
+        if activate {
+            // SAFETY: Explicit click/hotkey grants foreground focus for Esc/1-5/Tab.
+            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOW) };
+            // SAFETY: Brings expanded card to foreground so local shortcuts fire reliably.
+            let _ = unsafe { SetForegroundWindow(self.hwnd) };
+        } else {
+            // SAFETY: Non-activating alert expand preserves active app focus.
+            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+        }
         self.anim = Some(MorphAnim::start(
-            Instant::now(),
+            now,
+            AnimKind::CardExpand,
             from,
             AnimFrame::EXPANDED,
-            true,
         ));
         self.state.mode = AppMode::AnimatingExpand;
         self.state.mark_dirty();
-        self.paint_frame(from, Instant::now());
+        self.paint_frame(from, now);
         self.start_animation_timer();
     }
 
@@ -1147,28 +1417,28 @@ impl App {
         self.kill_timer(IDT_POMODORO_UI);
         self.kill_timer(IDT_BRIGHTNESS_DEBOUNCE);
         self.kill_timer(IDT_ALERT_AUTOCOLLAPSE);
+        self.kill_timer(IDT_HOVER_LEAVE);
         self.stop_hardware_poll();
         self.state.brightness.close_tab();
+        self.state.quick.close_tab();
 
         if !animations_enabled() {
             self.finish_collapse();
             return;
         }
 
+        let now = Instant::now();
         let from = self
             .anim
             .as_ref()
             .map(MorphAnim::current)
             .unwrap_or(AnimFrame::EXPANDED);
-        self.anim = Some(MorphAnim::start(
-            Instant::now(),
-            from,
-            AnimFrame::COLLAPSED,
-            false,
-        ));
+        let target = self.idle_collapsed_frame(now);
+        self.set_pill_window(SWAP_W_DIP, SWAP_H_DIP, EXPANDED_TOP_DIP, 0, false);
+        self.anim = Some(MorphAnim::start(now, AnimKind::CardCollapse, from, target));
         self.state.mode = AppMode::AnimatingCollapse;
         self.state.mark_dirty();
-        self.paint_frame(from, Instant::now());
+        self.paint_frame(from, now);
         self.start_animation_timer();
     }
 
@@ -1178,6 +1448,7 @@ impl App {
         self.anim = None;
         self.state.mode = AppMode::Collapsed;
         self.state.collapsed_visual = CollapsedVisualState::Compact;
+        self.peek_state = CollapsedPeekState::Idle;
         self.state.hover = HoverTarget::None;
         self.collapsed_hovered = false;
         self.state.mark_dirty();
@@ -1188,16 +1459,16 @@ impl App {
             .pixel_shift
             .next_offset_px(self.state.config.general.oled_pixel_shift);
 
-        self.paint_frame(AnimFrame::COLLAPSED, now);
+        let idle = self.idle_collapsed_frame(now);
         set_no_activate(self.hwnd, true);
-        let collapsed_rect = compute_pill_rect_shifted(
-            self.state.layout,
-            COLLAPSED_W_DIP,
+        self.set_pill_window(
+            idle.width_dip,
             COLLAPSED_H_DIP,
             COLLAPSED_TOP_DIP,
             self.state.pixel_shift_px,
+            false,
         );
-        set_window_rect(self.hwnd, collapsed_rect, false);
+        self.paint_frame(idle, now);
 
         self.sync_pomodoro_timers(now);
         self.arm_collapsed_idle_timers(now);
@@ -1209,10 +1480,12 @@ impl App {
         self.edit_popup.hide();
         self.kill_all_timers();
         self.anim = None;
+        self.peek_state = CollapsedPeekState::Idle;
         self.collapsed_hovered = false;
         let _ = self.eyes.cancel_all();
         self.stop_hardware_poll();
         self.state.brightness.close_tab();
+        self.state.quick.close_tab();
         self.state.currency.cancel_inflight();
         self.state.ai.cancel_inflight();
         self.state.mode = AppMode::Disabled;
@@ -1226,16 +1499,18 @@ impl App {
     fn wake_from_disabled(&mut self) {
         let now = Instant::now();
         self.state.mode = AppMode::Collapsed;
+        self.peek_state = CollapsedPeekState::Idle;
         self.state.layout = monitor_bounds_for_window(self.hwnd);
-        let rect = compute_pill_rect(
-            self.state.layout,
-            COLLAPSED_W_DIP,
+        let idle = self.idle_collapsed_frame(now);
+        set_no_activate(self.hwnd, true);
+        self.set_pill_window(
+            idle.width_dip,
             COLLAPSED_H_DIP,
             COLLAPSED_TOP_DIP,
+            self.state.pixel_shift_px,
+            false,
         );
-        set_no_activate(self.hwnd, true);
-        set_window_rect(self.hwnd, rect, false);
-        self.paint_frame(AnimFrame::COLLAPSED, now);
+        self.paint_frame(idle, now);
         // SAFETY: Restores collapsed pill without stealing focus.
         let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
         self.tray.update_tooltip(&build_tooltip(&self.state));
@@ -1256,12 +1531,15 @@ impl App {
             self.kill_timer(IDT_POMODORO_UI);
             self.kill_timer(IDT_BRIGHTNESS_DEBOUNCE);
             self.kill_timer(IDT_ALERT_AUTOCOLLAPSE);
+            self.kill_timer(IDT_HOVER_LEAVE);
             let eye_ops = self.eyes.cancel_all();
             self.apply_eye_ops(eye_ops);
             self.anim = None;
+            self.peek_state = CollapsedPeekState::Idle;
             self.stop_anim_timer_if_idle();
             self.stop_hardware_poll();
             self.state.brightness.close_tab();
+            self.state.quick.close_tab();
             self.state.mode = AppMode::FullscreenHidden;
             set_no_activate(self.hwnd, true);
             // SAFETY: Auto-hides pill during fullscreen apps/videos/games.
@@ -1271,19 +1549,20 @@ impl App {
             let now = Instant::now();
             self.state.mode = AppMode::Collapsed;
             self.state.collapsed_visual = CollapsedVisualState::Compact;
+            self.peek_state = CollapsedPeekState::Idle;
             self.state.pixel_shift_px = self
                 .state
                 .pixel_shift
                 .next_offset_px(self.state.config.general.oled_pixel_shift);
-            let rect = compute_pill_rect_shifted(
-                self.state.layout,
-                COLLAPSED_W_DIP,
+            let idle = self.idle_collapsed_frame(now);
+            self.set_pill_window(
+                idle.width_dip,
                 COLLAPSED_H_DIP,
                 COLLAPSED_TOP_DIP,
                 self.state.pixel_shift_px,
+                false,
             );
-            set_window_rect(self.hwnd, rect, false);
-            self.paint_frame(AnimFrame::COLLAPSED, now);
+            self.paint_frame(idle, now);
             // SAFETY: Restores collapsed pill after exiting fullscreen without stealing focus.
             let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
             self.arm_collapsed_idle_timers(now);
@@ -1299,12 +1578,21 @@ impl App {
         }
 
         if let Some(anim) = self.anim.as_mut() {
+            let kind = anim.kind();
             let (frame, settled) = anim.sample(now);
             if settled {
-                match self.state.mode {
-                    AppMode::AnimatingExpand => {
+                match kind {
+                    AnimKind::CardExpand => {
                         self.anim = None;
                         self.state.mode = AppMode::Expanded;
+                        // Shrink HWND once to exact 420x296 DIP on settle.
+                        self.set_pill_window(
+                            EXPANDED_W_DIP,
+                            EXPANDED_H_DIP,
+                            EXPANDED_TOP_DIP,
+                            0,
+                            false,
+                        );
                         self.sync_pomodoro_timers(now);
                         self.paint_frame(AnimFrame::EXPANDED, now);
                         let want_focus = self.focus_edit_on_settle;
@@ -1312,11 +1600,28 @@ impl App {
                         self.sync_edit_popup(want_focus);
                         needs_paint = false;
                     }
-                    AppMode::AnimatingCollapse => {
+                    AnimKind::CardCollapse => {
                         self.finish_collapse();
                         needs_paint = false;
                     }
-                    _ => self.anim = None,
+                    AnimKind::PeekExpand => {
+                        self.anim = None;
+                        self.peek_state = CollapsedPeekState::Peeking;
+                        // Shrink HWND once to exact 180x28 DIP on hover-peek settle.
+                        self.set_pill_window(
+                            HOVER_PEEK_W_DIP,
+                            COLLAPSED_H_DIP,
+                            COLLAPSED_TOP_DIP,
+                            self.state.pixel_shift_px,
+                            false,
+                        );
+                        self.paint_frame(AnimFrame::HOVER_PEEK, now);
+                        needs_paint = false;
+                    }
+                    AnimKind::PeekShrink => {
+                        self.finish_peek_shrink(now);
+                        needs_paint = false;
+                    }
                 }
             } else {
                 self.paint_frame(frame, now);
@@ -1366,8 +1671,20 @@ impl App {
     }
 
     fn start_animation_timer(&self) {
-        // SAFETY: Temporary 16ms (~60Hz) timer strictly killed when any_animation_active() is false.
-        unsafe { SetTimer(Some(self.hwnd), IDT_ANIMATION, 16, None) };
+        // SAFETY: Temporary 10ms timer strictly killed when any_animation_active() is false (no timeBeginPeriod).
+        unsafe { SetTimer(Some(self.hwnd), IDT_ANIMATION, ANIM_TICK_MS, None) };
+    }
+
+    fn arm_hover_leave_timer(&self) {
+        // SAFETY: One-shot 120ms anti-flicker hover leave timer; killed on first tick or re-enter.
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                IDT_HOVER_LEAVE,
+                HOVER_LEAVE_DEBOUNCE_MS,
+                None,
+            )
+        };
     }
 
     fn stop_anim_timer_if_idle(&self) {
@@ -1404,6 +1721,7 @@ impl App {
             IDT_BRIGHTNESS_DEBOUNCE,
             IDT_HW_POLL,
             IDT_IDLE_STYLE,
+            IDT_HOVER_LEAVE,
         ] {
             self.kill_timer(id);
         }
@@ -1425,7 +1743,14 @@ impl App {
         };
         if self
             .renderer
-            .render(&self.state, frame, eye_vis, now)
+            .render(
+                &self.state,
+                frame,
+                self.current_win_w_dip,
+                self.current_win_h_dip,
+                eye_vis,
+                now,
+            )
             .is_ok()
         {
             self.state.is_dirty = false;
@@ -1438,20 +1763,37 @@ impl App {
         }
         match self.state.mode {
             AppMode::Expanded => AnimFrame::EXPANDED,
-            _ => AnimFrame::COLLAPSED,
+            AppMode::Collapsed if self.peek_state == CollapsedPeekState::Peeking => {
+                AnimFrame::HOVER_PEEK
+            }
+            _ => self.idle_collapsed_frame(Instant::now()),
         }
     }
 
-    fn reposition_for_current_mode(&self) {
-        let (w, h, top) = if self.state.is_expanded_or_expanding()
+    fn reposition_for_current_mode(&mut self) {
+        let now = Instant::now();
+        let (w, h, top, shift) = if self.state.mode == AppMode::AnimatingExpand
             || self.state.mode == AppMode::AnimatingCollapse
         {
-            (EXPANDED_W_DIP, EXPANDED_H_DIP, EXPANDED_TOP_DIP)
+            (SWAP_W_DIP, SWAP_H_DIP, EXPANDED_TOP_DIP, 0)
+        } else if self.state.mode == AppMode::Expanded {
+            (EXPANDED_W_DIP, EXPANDED_H_DIP, EXPANDED_TOP_DIP, 0)
+        } else if self.peek_state == CollapsedPeekState::Peeking {
+            (
+                HOVER_PEEK_W_DIP,
+                COLLAPSED_H_DIP,
+                COLLAPSED_TOP_DIP,
+                self.state.pixel_shift_px,
+            )
         } else {
-            (COLLAPSED_W_DIP, COLLAPSED_H_DIP, COLLAPSED_TOP_DIP)
+            (
+                self.idle_collapsed_w(now),
+                COLLAPSED_H_DIP,
+                COLLAPSED_TOP_DIP,
+                self.state.pixel_shift_px,
+            )
         };
-        let rect = compute_pill_rect(self.state.layout, w, h, top);
-        set_window_rect(self.hwnd, rect, false);
+        self.set_pill_window(w, h, top, shift, false);
     }
 
     fn ensure_mouse_tracking(&mut self) {

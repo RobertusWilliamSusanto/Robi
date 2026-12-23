@@ -19,6 +19,8 @@ Enable only the exact features listed below to keep compile times fast and binar
 | Hardware Monitor | `GetSystemTimes`, `GlobalMemoryStatusEx`, `PdhOpenQueryW`, `PdhAddEnglishCounterW`, `PdhCollectQueryData`, `PdhGetFormattedCounterArrayW`, `PdhCloseQuery`, `CreateToolhelp32Snapshot`, `Process32FirstW`, `Process32NextW`, `OpenProcess`, `GetProcessTimes`, `IsProcessCritical`, `TerminateProcess`, `K32GetProcessMemoryInfo` | `Win32_System_Threading`, `Win32_System_SystemInformation`, `Win32_System_Performance`, `Win32_System_Diagnostics_ToolHelp`, `Win32_System_ProcessStatus`, `Win32_System_Power` |
 | Display Brightness (DDC/CI) | `QueryDisplayConfig`, `GetDisplayConfigBufferSizes`, `DisplayConfigGetDeviceInfo`, `GetNumberOfPhysicalMonitorsFromHMONITOR`, `GetPhysicalMonitorsFromHMONITOR`, `GetMonitorBrightness`, `SetMonitorBrightness`, `DestroyPhysicalMonitors` | `Win32_Devices_Display` |
 | Display Brightness (WMI) | `CoInitializeEx`, `CoInitializeSecurity`, `CoSetProxyBlanket`, `CoCreateInstance`, `IWbemLocator`, `IWbemServices`, `WmiMonitorBrightness`, `WmiMonitorBrightnessMethods::WmiSetBrightness` (`ExecMethod` on instance `__RELPATH`), `VARIANT` | `Win32_System_Wmi`, `Win32_System_Com`, `Win32_System_Variant`, `Win32_System_Ole`, `Win32_System_Rpc` |
+| Quick Controls (Radios / WLAN / BT) | `Windows.Devices.Radios.Radio` (`GetRadiosAsync`, `RequestAccessAsync`, `SetStateAsync`), `IVectorView<Radio>`, `WlanOpenHandle`, `WlanCloseHandle`, `WlanEnumInterfaces`, `WlanQueryInterface`, `WlanFreeMemory`, `BluetoothFindFirstDevice`, `BluetoothFindNextDevice`, `BluetoothFindDeviceClose` | `Devices_Radios`, `Foundation_Collections`, `Win32_NetworkManagement_WiFi`, `Win32_Devices_Bluetooth` |
+| Quick Controls (Core Audio Volume) | `IMMDeviceEnumerator`, `IMMNotificationClient`, `IAudioEndpointVolume`, `IAudioEndpointVolumeCallback`, `AUDIO_VOLUME_NOTIFICATION_DATA`, `PROPVARIANT` | `Win32_Media_Audio`, `Win32_Media_Audio_Endpoints`, `Win32_System_Com_StructuredStorage` |
 | Networking (WinHTTP) | `WinHttpOpen`, `WinHttpConnect`, `WinHttpOpenRequest`, `WinHttpSendRequest`, `WinHttpReceiveResponse`, `WinHttpQueryHeaders`, `WinHttpQueryDataAvailable`, `WinHttpReadData`, `WinHttpSetTimeouts`, `WinHttpCloseHandle` | `Win32_Networking_WinHttp` |
 | Secrets (DPAPI) | `CryptProtectData`, `CryptUnprotectData`, `LocalFree` | `Win32_Security_Cryptography`, `Win32_System_Memory` |
 | Storage, Clipboard, Audio & Autostart | `MoveFileExW`, `OpenClipboard`, `SetClipboardData`, `ShellExecuteW`, `PlaySoundW`, `RegOpenKeyExW`, `RegSetValueExW`, `RegDeleteValueW` | `Win32_Storage_FileSystem`, `Win32_System_DataExchange`, `Win32_Media_Audio`, `Win32_System_Registry` |
@@ -42,7 +44,7 @@ For OS version detection (`RtlGetVersion`), call `ntdll.dll` directly via a mini
 Returning `HTTRANSPARENT` from `WM_NCHITTEST` passes mouse clicks only to sibling windows owned by the **same thread**. It fails to pass clicks through to maximized browser tabs or caption buttons belonging to other processes.
 
 ### Robi's Cross-Process Solution
-1. **Tight-bounds `HWND` at idle:** When collapse settles, `SetWindowPos` shrinks the `HWND` bounds once to exact `180 x 28` DIP. Never allocate a full-width invisible top bar.
+1. **Tight-bounds `HWND` at idle:** When hover-peek or collapse settles, `SetWindowPos` shrinks the `HWND` bounds once to exact `56 x 28` DIP (icon-only idle), `180 x 28` DIP (hover-peek settled), or `420 x 296` DIP (expanded). Never allocate a full-width invisible top bar.
 2. **DirectComposition rounded clip (no `SetWindowRgn`):** Render anti-aliased `14`/`18` DIP rounded corners in Direct2D and animate bounds with `IDCompositionRectangleClip`. Do NOT call `SetWindowRgn` (which causes aliased corners and fights DWM).
 3. **Window styles:** Main `HWND` uses `WS_POPUP` with extended styles `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`. Keep `WS_EX_NOACTIVATE` while collapsed (and during Pomodoro auto-expand alerts). Clear `WS_EX_NOACTIVATE` and call `SetForegroundWindow` when expanding via hotkey or explicit click so `Esc`, `1` to `5`, and `Tab` work reliably; restore `WS_EX_NOACTIVATE` on collapse.
 4. **Owned popup `EDIT` (Phase 4):** Never attach a GDI child `EDIT` onto `WS_EX_NOREDIRECTIONBITMAP`. Host `EDIT` inside a separate `WS_POPUP` window owned by the main `HWND`, shown only while Tab 4 or Tab 5 is active and hidden (`SW_HIDE`) immediately on tab switch or collapse.
@@ -116,6 +118,10 @@ Call `MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)` -> `GetMonitorInfoW` (`
 | External HDMI/DP with DDC/CI disabled in OSD | DXVA2 returns `FALSE` | Retry once after 100 ms; if still failing, disable slider and show "Enable DDC/CI in monitor OSD." |
 | Virtual / RDP / mirror display | None | Show "Brightness unavailable on virtual display." |
 | Multi-monitor (laptop + external) | Per-monitor selection | Cycle chip switches active target `HMONITOR` and re-queries its backend |
+
+### Quick Controls URI Allowlist (`open_settings_uri`)
+Exact-string match only (rejects query strings, control characters, and arbitrary paths):
+`ms-settings:`, `ms-settings:network-wifi`, `ms-settings:bluetooth`, `ms-settings:network-airplanemode`, `ms-settings:batterysaver`, `ms-settings:easeofaccess`, `ms-settings:camera`, `ms-settings:apps-volume`, `ms-settings:sound`.
 
 ## 7. External HTTP APIs and Error Handling
 

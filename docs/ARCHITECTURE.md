@@ -88,10 +88,10 @@ Before creating any D3D11 device, enumerate adapters via `IDXGIFactory6::EnumAda
 1. `ID3D11Device` + `IDXGIDevice` (`D3D11_CREATE_DEVICE_BGRA_SUPPORT`).
 2. `ID2D1Factory1` -> `ID2D1Device` -> `ID2D1DeviceContext`.
 3. `IDWriteFactory` (shared font collection and cached `IDWriteTextFormat` objects).
-4. `IDXGISwapChain1` created with `CreateSwapChainForComposition` at the max expanded pixel dimensions (`ceil(420 * dpi_scale) x ceil(296 * dpi_scale)`), `DXGI_FORMAT_B8G8R8A8_UNORM`, `DXGI_ALPHA_MODE_PREMULTIPLIED`, `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`, `BufferCount = 2`. Never resized during animation ticks.
+4. `IDXGISwapChain1` created with `CreateSwapChainForComposition` at `ceil(444 * dpi_scale) x ceil(316 * dpi_scale)` (includes overshoot margin for spring animations), `DXGI_FORMAT_B8G8R8A8_UNORM`, `DXGI_ALPHA_MODE_PREMULTIPLIED`, `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`, `BufferCount = 2`. Never resized during animation ticks.
 5. `IDCompositionDevice` -> `IDCompositionTarget` (`CreateTargetForHwnd`) -> `IDCompositionVisual` (`SetContent(swap_chain)`) + `IDCompositionRectangleClip` (`visual.SetClip(clip)` for animated rounded bounds with zero swap-chain thrashing).
 6. Direct2D target bitmap wraps the swap chain back buffer with the active monitor DPI (`SetDpi(dpi, dpi)`).
-7. When collapse settles, `KillTimer` executes immediately and `SetWindowPos` shrinks the `HWND` bounds once to tight `180 x 28` DIP for 100% cross-process click-through safety at idle.
+7. When hover-peek or collapse settles, `KillTimer` executes immediately and `SetWindowPos` shrinks the `HWND` bounds once to exact `56 x 28` DIP (idle), `180 x 28` DIP (peek), or `420 x 296` DIP (expanded) for cross-process click-through safety.
 
 ### Dirty-Flag Drawing and Device-Lost Recovery
 - Painting runs exclusively inside `WM_PAINT` (triggered by `InvalidateRect` when `state.is_dirty == true`).
@@ -208,6 +208,8 @@ src/
     fullscreen.rs         # SetWinEventHook + SHQueryUserNotificationState detector
     hardware.rs           # GetSystemTimes, RAM, passive PDH GPU/NPU, ToolHelp, End Task
     display.rs            # QueryDisplayConfig, WMI (ROOT\WMI), and DXVA2 DDC/CI wrapper
+    radios.rs             # WinRT Radios, WLAN SSID (bounded), Bluetooth connected name
+    audio_ctrl.rs         # Core Audio IAudioEndpointVolume + callback guards (Tab 3 only)
     edit_ctrl.rs          # Owned popup HWND hosting dark-styled Win32 EDIT (Phase 4)
     http_winhttp.rs       # Synchronous WinHTTP HTTPS/HTTP GET/POST with timeouts
     dpapi.rs              # CryptProtectData / CryptUnprotectData + Base64 helper
@@ -225,7 +227,7 @@ src/
       collapsed.rs        # Collapsed pill and OLED hairline renderer
       pomodoro.rs         # Tab 1 layout and hit-testing
       hardware.rs         # Tab 2 metric cards and Top 5 process rows
-      brightness.rs       # Tab 3 monitor badge, slider, preset chips
+      quick_controls.rs     # Tab 3 3x2 tiles, brightness + volume sliders, footer
       currency.rs         # Tab 4 converter controls, multi-quote strip, date footer
       ai_translate.rs     # Tab 5 mode toggle, response view, error banners
   modules/
@@ -233,6 +235,7 @@ src/
     pomodoro.rs           # Instant-based state machine, sleep/resume math
     hardware.rs           # GetSystemTimes, GlobalMemoryStatusEx, PDH GPU, ToolHelp, End Task
     brightness.rs         # QueryDisplayConfig detector, WMI MTA worker, DXVA2 DDC/CI
+    quick_controls.rs     # Tab 3 radio toggle coalesce, power status, audio worker handle
     currency.rs           # Frankfurter v2 client, decimal math, TTL cache check
     ai_translate.rs       # Gemini Free Tier & Ollama, 3-layer quota & anti-trap guardrails
   storage/

@@ -1,9 +1,11 @@
 use std::ffi::c_void;
 use std::sync::atomic::{compiler_fence, Ordering};
 
+use windows::Win32::Devices::Bluetooth::{BluetoothFindDeviceClose, HBLUETOOTH_DEVICE_FIND};
 use windows::Win32::Devices::Display::{DestroyPhysicalMonitors, PHYSICAL_MONITOR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, HWND, S_FALSE, S_OK};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HBRUSH, HFONT};
+use windows::Win32::NetworkManagement::WiFi::{WlanCloseHandle, WlanFreeMemory};
 use windows::Win32::Networking::WinHttp::WinHttpCloseHandle;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::System::Performance::{PdhCloseQuery, PDH_HQUERY};
@@ -335,6 +337,66 @@ impl Drop for OwnedHkey {
         if !self.0.is_invalid() {
             // SAFETY: Closes registry key handle exclusively owned by this guard.
             let _ = unsafe { RegCloseKey(self.0) };
+        }
+    }
+}
+
+pub struct WlanHandleGuard(HANDLE);
+
+impl WlanHandleGuard {
+    pub fn new(handle: HANDLE) -> Self {
+        Self(handle)
+    }
+
+    pub fn raw(&self) -> HANDLE {
+        self.0
+    }
+}
+
+impl Drop for WlanHandleGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Closes WLAN client handle exclusively owned by this guard.
+            let _ = unsafe { WlanCloseHandle(self.0, None) };
+        }
+    }
+}
+
+pub struct WlanMemoryGuard(*mut c_void);
+
+impl WlanMemoryGuard {
+    pub fn new(ptr: *mut c_void) -> Self {
+        Self(ptr)
+    }
+}
+
+impl Drop for WlanMemoryGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Frees memory allocated by WlanEnumInterfaces/WlanQueryInterface.
+            unsafe { WlanFreeMemory(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
+pub struct BtFindGuard(HBLUETOOTH_DEVICE_FIND);
+
+impl BtFindGuard {
+    pub fn new(handle: HBLUETOOTH_DEVICE_FIND) -> Self {
+        Self(handle)
+    }
+
+    pub fn raw(&self) -> HBLUETOOTH_DEVICE_FIND {
+        self.0
+    }
+}
+
+impl Drop for BtFindGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Closes valid Bluetooth find handle returned by BluetoothFindFirstDevice.
+            let _ = unsafe { BluetoothFindDeviceClose(self.0) };
         }
     }
 }

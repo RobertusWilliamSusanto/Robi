@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use app::App;
-use render::animation::{COLLAPSED_H_DIP, COLLAPSED_TOP_DIP, COLLAPSED_W_DIP};
+use render::animation::{COLLAPSED_H_DIP, COLLAPSED_IDLE_W_DIP, COLLAPSED_TOP_DIP};
 use win32::guards::OwnedHandle;
 use win32::window::{
     compute_pill_rect, init_dpi_awareness, primary_monitor_bounds, register_and_create_main_window,
@@ -58,8 +58,12 @@ fn run() -> Result<(), RobiError> {
     init_dpi_awareness();
 
     let layout = primary_monitor_bounds();
-    let initial_rect =
-        compute_pill_rect(layout, COLLAPSED_W_DIP, COLLAPSED_H_DIP, COLLAPSED_TOP_DIP);
+    let initial_rect = compute_pill_rect(
+        layout,
+        COLLAPSED_IDLE_W_DIP,
+        COLLAPSED_H_DIP,
+        COLLAPSED_TOP_DIP,
+    );
     let mut hwnd = register_and_create_main_window("RobiNotchWindowClass", wndproc, initial_rect)?;
 
     let mut app = Box::new(App::new(hwnd.raw())?);

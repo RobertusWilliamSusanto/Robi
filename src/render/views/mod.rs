@@ -1,8 +1,8 @@
 pub mod ai_translate;
-pub mod brightness;
 pub mod currency;
 pub mod hardware;
 pub mod pomodoro;
+pub mod quick_controls;
 
 use windows::Win32::Graphics::Direct2D::Common::{D2D1_COLOR_F, D2D_RECT_F};
 use windows::Win32::Graphics::Direct2D::{

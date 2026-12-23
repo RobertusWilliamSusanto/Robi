@@ -3,6 +3,7 @@ pub mod brightness;
 pub mod currency;
 pub mod hardware;
 pub mod pomodoro;
+pub mod quick_controls;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -10,6 +11,7 @@ use std::sync::{Arc, Mutex};
 use self::hardware::HardwareSnapshot;
 use crate::storage::rates_cache::RatesCache;
 use crate::win32::display::BrightnessBackend;
+use crate::win32::radios::RadiosSnapshot;
 use crate::win32::window::WM_APP_WORKER_EVENT;
 
 #[derive(Clone, Debug)]
@@ -51,6 +53,15 @@ pub enum WorkerEvent {
         result: Result<String, String>,
         rate_limited: bool,
     },
+    RadiosSnapshot {
+        generation: u64,
+        snapshot: RadiosSnapshot,
+    },
+    AudioSnapshot {
+        generation: u64,
+        volume_pct: Option<u8>,
+        muted: bool,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -63,6 +74,15 @@ impl WorkerEventQueue {
         if let Ok(mut q) = self.inner.lock() {
             q.push_back(event);
         }
+    }
+
+    /// Non-blocking push for Core Audio callbacks (never blocks if UI holds mutex).
+    pub fn try_push(&self, event: WorkerEvent) -> bool {
+        let Ok(mut q) = self.inner.try_lock() else {
+            return false;
+        };
+        q.push_back(event);
+        true
     }
 
     pub fn drain(&self) -> Vec<WorkerEvent> {

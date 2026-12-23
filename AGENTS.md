@@ -41,6 +41,9 @@ Verify `target\release\robi.exe` stays strictly under `5,242,880` bytes (5 MB).
   - `PhysicalMonitorsGuard` -> `DestroyPhysicalMonitors`
   - `PdhQueryGuard` -> `PdhCloseQuery`
   - `WinHttpHandle` -> `WinHttpCloseHandle`
+  - `WlanHandleGuard` -> `WlanCloseHandle`
+  - `WlanMemoryGuard` -> `WlanFreeMemory`
+  - `BtFindGuard` -> `BluetoothFindDeviceClose`
   - `DpapiBlob` -> volatile zeroize bytes + `LocalFree`
   - `ComGuard` -> `CoUninitialize`
 - **DirectComposition window rules:** Use `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW`. Do NOT use `SetWindowRgn`, `DWMSBT_TRANSIENTWINDOW`, or `DWMWCP_ROUND`. Host Win32 `EDIT` controls inside an owned `WS_POPUP` window (never as a direct child of `WS_EX_NOREDIRECTIONBITMAP`). Animate via `IDCompositionRectangleClip` without resizing the swap chain per tick; shrink `HWND` once on collapse settle.
@@ -48,9 +51,9 @@ Verify `target\release\robi.exe` stays strictly under `5,242,880` bytes (5 MB).
 ## 4. Non-Negotiable Invariants
 
 - **Zero-idle CPU:** Main UI thread runs a blocking `GetMessageW` loop. Call `KillTimer` immediately when animations settle (`|current - target| < 0.5 DIP` or `t >= duration`) and when exiting active tabs.
-- **Zero background polling:** Hardware Monitor (`GetSystemTimes`, `GlobalMemoryStatusEx`, PDH, `CreateToolhelp32Snapshot`) runs ONLY while Tab 2 is actively visible. Currency fetches only on tab open past 60m TTL or manual Refresh. AI/Translate fetches only on `Enter`/Send.
+- **Zero background polling:** Hardware Monitor (`GetSystemTimes`, `GlobalMemoryStatusEx`, PDH, `CreateToolhelp32Snapshot`) runs ONLY while Tab 2 is actively visible. Quick Controls radios/WLAN/Core Audio callbacks run ONLY while Tab 3 is actively visible (zero periodic timers). Currency fetches only on tab open past 60m TTL or manual Refresh. AI/Translate fetches only on `Enter`/Send.
 - **Hybrid-GPU safety:** Create D3D11 with `DXGI_GPU_PREFERENCE_MINIMUM_POWER` (fallback `D3D_DRIVER_TYPE_WARP`). Query GPU utilization exclusively via passive PDH counters (`\GPU Engine(*)\Utilization Percentage`).
-- **Dual-backend brightness:** Route internal laptop panels to `ROOT\WMI` (`WmiSetBrightness`) and external monitors to DXVA2 (`SetMonitorBrightness`), always debounced (`65 ms`) on an off-UI worker thread.
+- **Quick Controls & dual-backend brightness:** Route internal laptop panels to `ROOT\WMI` (`WmiSetBrightness`) and external monitors to DXVA2 (`SetMonitorBrightness`), always debounced (`65 ms`) on an off-UI worker thread. Use official WinRT `Windows.Devices.Radios.Radio`, WLAN API, and Core Audio (`IAudioEndpointVolume`) with exact-allowlisted `ms-settings:` URIs and zero undocumented APIs.
 - **Zero-budget APIs & quota guardrails:** Use Frankfurter API v2 (`https://api.frankfurter.dev/v2`) parsed via `serde_json::value::RawValue` for currency, Gemini API Free Tier (`gemini-3.5-flash-lite` default) via `x-goog-api-key` header with 3-layer quota/anti-trap guardrails for AI/Translate, and optional local Ollama (`http://localhost:11434/v1/chat/completions`).
 - **Binary & CRT safety:** Keep release profile (`opt-level = "z"`, `lto = true`, `codegen-units = 1`, `panic = "abort"`, `strip = true`) with static CRT on MSVC (`+crt-static`) and zero panics across `extern "system"` boundaries.
 - **Security:** Encrypt API keys via Windows DPAPI (`CRYPTPROTECT_UI_FORBIDDEN`). Block critical system PIDs/processes (`IsProcessCritical` + hard blocklist) and require 2-step confirmation for End Task.
@@ -67,7 +70,7 @@ Verify `target\release\robi.exe` stays strictly under `5,242,880` bytes (5 MB).
 - Adding any crate dependency beyond `windows`, `serde`, and `serde_json`.
 - Making breaking changes to `config.json` or `rates_cache.json` schemas.
 - Changing default global hotkeys or the default Gemini model.
-- Adding modules beyond the 5 scoped modules (Pomodoro, Hardware, Brightness, Currency, Translate/AI).
+- Adding modules beyond the 5 scoped modules (Pomodoro, Hardware, Quick Controls, Currency, Translate/AI).
 
 ### Never
 - Introduce Electron, Tauri, WebView2, Chromium, `tokio`, `reqwest`, `rustls`, or `openssl`.

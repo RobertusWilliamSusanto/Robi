@@ -40,6 +40,7 @@ pub struct RamInfo {
 pub struct BatteryInfo {
     pub percent: u8,
     pub on_ac: bool,
+    pub energy_saver: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -95,17 +96,27 @@ pub fn read_ram_info() -> Option<RamInfo> {
     })
 }
 
-pub fn read_battery_info() -> Option<BatteryInfo> {
+pub fn read_power_state() -> (Option<BatteryInfo>, bool) {
     let mut status = SYSTEM_POWER_STATUS::default();
     // SAFETY: status is valid writable stack memory.
-    unsafe { GetSystemPowerStatus(&mut status) }.ok()?;
-    if (status.BatteryFlag & 128) != 0 || status.BatteryLifePercent == 255 {
-        return None;
+    if unsafe { GetSystemPowerStatus(&mut status) }.is_err() {
+        return (None, false);
     }
-    Some(BatteryInfo {
-        percent: status.BatteryLifePercent.min(100),
-        on_ac: status.ACLineStatus == 1,
-    })
+    let energy_saver = status.SystemStatusFlag != 0;
+    let battery = if (status.BatteryFlag & 128) != 0 || status.BatteryLifePercent == 255 {
+        None
+    } else {
+        Some(BatteryInfo {
+            percent: status.BatteryLifePercent.min(100),
+            on_ac: status.ACLineStatus == 1,
+            energy_saver,
+        })
+    };
+    (battery, energy_saver)
+}
+
+pub fn read_battery_info() -> Option<BatteryInfo> {
+    read_power_state().0
 }
 
 /// Passive OS-only PDH query for GPU (and optional NPU) utilization.
