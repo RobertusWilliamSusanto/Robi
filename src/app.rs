@@ -8,11 +8,12 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, GetWindowRect, KillTimer, PostQuitMessage, SetForegroundWindow,
-    SetTimer, SetWindowPos, ShowWindow, HTCLIENT, PBT_APMPOWERSTATUSCHANGE, PBT_APMRESUMEAUTOMATIC,
-    PBT_APMRESUMESUSPEND, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-    WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
+    SetTimer, SetWindowPos, ShowWindow, HTCLIENT, HWND_TOPMOST, PBT_APMPOWERSTATUSCHANGE,
+    PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, SWP_NOACTIVATE, SW_HIDE, SW_SHOW,
+    SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CAPTURECHANGED, WM_COMMAND, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_POWERBROADCAST,
+    WM_RBUTTONUP, WM_TIMER,
 };
 
 use crate::modules::ai_translate::{AiMode, StatusTone, AI_STUDIO_URL};
@@ -46,12 +47,12 @@ use crate::win32::fullscreen::{is_fullscreen_active, FullscreenHook};
 use crate::win32::hotkey::{HotkeyAction, HotkeyManager};
 use crate::win32::tray::{
     TrayIcon, IDM_EXIT, IDM_IDLE_AUTOHIDE, IDM_IDLE_COMPACT, IDM_IDLE_HAIRLINE,
-    IDM_TOGGLE_AUTOSTART, IDM_TOGGLE_EXPAND, IDM_TOGGLE_SLEEP,
+    IDM_TOGGLE_AUTOSTART, IDM_TOGGLE_EXPAND, IDM_TOGGLE_HIDE_FULLSCREEN, IDM_TOGGLE_SLEEP,
 };
 use crate::win32::window::{
-    animations_enabled, capture_mouse, compute_pill_rect_shifted, copy_text_to_clipboard,
-    monitor_bounds_for_window, open_external_url, open_settings_uri, release_mouse,
-    set_no_activate, IDT_ALERT_AUTOCOLLAPSE, IDT_ANIMATION, IDT_BRIGHTNESS_DEBOUNCE,
+    animations_enabled, assert_topmost, capture_mouse, compute_pill_rect_shifted,
+    copy_text_to_clipboard, monitor_bounds_for_window, open_external_url, open_settings_uri,
+    release_mouse, set_no_activate, IDT_ALERT_AUTOCOLLAPSE, IDT_ANIMATION, IDT_BRIGHTNESS_DEBOUNCE,
     IDT_EYE_BLINK_DELAY, IDT_EYE_SLEEP, IDT_HOVER_LEAVE, IDT_HW_POLL, IDT_IDLE_STYLE,
     IDT_POMODORO_UI, IDT_POMODORO_WAKE, WM_APP_EDIT_CHANGED, WM_APP_EDIT_ESCAPE,
     WM_APP_EDIT_FOCUS_LOST, WM_APP_EDIT_SUBMIT, WM_APP_FULLSCREEN_CHECK, WM_APP_TRAY,
@@ -1007,6 +1008,7 @@ impl App {
                 self.paint_now();
             }
         }
+        self.reassert_topmost_if_visible();
     }
 
     fn sync_pomodoro_timers(&mut self, now: Instant) {
@@ -1093,6 +1095,7 @@ impl App {
             IDM_IDLE_COMPACT => self.set_idle_style(IdleStyle::Compact),
             IDM_IDLE_HAIRLINE => self.set_idle_style(IdleStyle::Hairline),
             IDM_IDLE_AUTOHIDE => self.set_idle_style(IdleStyle::AutoHide),
+            IDM_TOGGLE_HIDE_FULLSCREEN => self.toggle_hide_in_fullscreen(),
             IDM_TOGGLE_AUTOSTART => self.toggle_autostart(),
             IDM_EXIT => {
                 self.edit_popup.hide();
@@ -1114,11 +1117,19 @@ impl App {
             self.state.mode == AppMode::Disabled,
             self.state.is_expanded_or_expanding(),
             self.state.idle_style,
+            self.state.config.general.hide_in_fullscreen,
             self.state.autostart_enabled,
         );
         if cmd != 0 {
             self.handle_menu_command(cmd);
         }
+    }
+
+    fn toggle_hide_in_fullscreen(&mut self) {
+        self.state.config.general.hide_in_fullscreen =
+            !self.state.config.general.hide_in_fullscreen;
+        let _ = config::save(&self.state.storage_dir, &self.state.config);
+        self.sync_fullscreen();
     }
 
     fn set_idle_style(&mut self, style: IdleStyle) {
@@ -1520,11 +1531,23 @@ impl App {
         }
     }
 
+    fn reassert_topmost_if_visible(&self) {
+        let hidden_by_mode = matches!(
+            self.state.mode,
+            AppMode::Disabled | AppMode::FullscreenHidden
+        );
+        let hidden_by_autohide = self.state.mode == AppMode::Collapsed
+            && self.state.collapsed_visual == CollapsedVisualState::AutoHidden;
+        if !hidden_by_mode && !hidden_by_autohide {
+            assert_topmost(self.hwnd);
+        }
+    }
+
     fn sync_fullscreen(&mut self) {
         if self.state.mode == AppMode::Disabled {
             return;
         }
-        let fs = is_fullscreen_active(self.hwnd);
+        let fs = self.state.config.general.hide_in_fullscreen && is_fullscreen_active(self.hwnd);
         if fs && self.state.mode != AppMode::FullscreenHidden {
             self.edit_popup.hide();
             self.kill_timer(IDT_POMODORO_UI);
@@ -1564,7 +1587,10 @@ impl App {
             self.paint_frame(idle, now);
             // SAFETY: Restores collapsed pill after exiting fullscreen without stealing focus.
             let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+            self.reassert_topmost_if_visible();
             self.arm_collapsed_idle_timers(now);
+        } else if !fs {
+            self.reassert_topmost_if_visible();
         }
     }
 
@@ -1827,15 +1853,16 @@ fn dip_to_screen(win_rect: RECT, well: DipRect, scale: f32) -> RECT {
 }
 
 fn set_window_rect(hwnd: HWND, rect: RECT, activate: bool) {
-    let mut flags = SWP_NOZORDER;
-    if !activate {
-        flags |= SWP_NOACTIVATE;
-    }
-    // SAFETY: Moves/resizes our own top-level HWND on the UI thread.
+    let flags = if activate {
+        Default::default()
+    } else {
+        SWP_NOACTIVATE
+    };
+    // SAFETY: Moves/resizes our own top-level HWND while preserving HWND_TOPMOST Z-order.
     let _ = unsafe {
         SetWindowPos(
             hwnd,
-            None,
+            Some(HWND_TOPMOST),
             rect.left,
             rect.top,
             rect.right - rect.left,

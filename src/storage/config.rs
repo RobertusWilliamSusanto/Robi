@@ -41,6 +41,7 @@ pub struct GeneralConfig {
     pub idle_style: String,
     pub idle_timeout_secs: u32,
     pub oled_pixel_shift: bool,
+    pub hide_in_fullscreen: bool,
     pub autostart_enabled: bool,
     pub show_pomodoro_minutes_collapsed: bool,
 }
@@ -51,6 +52,7 @@ impl Default for GeneralConfig {
             idle_style: "compact".to_string(),
             idle_timeout_secs: 15,
             oled_pixel_shift: true,
+            hide_in_fullscreen: true,
             autostart_enabled: false,
             show_pomodoro_minutes_collapsed: false,
         }

@@ -50,19 +50,25 @@ Returning `HTTRANSPARENT` from `WM_NCHITTEST` passes mouse clicks only to siblin
 4. **Owned popup `EDIT` (Phase 4):** Never attach a GDI child `EDIT` onto `WS_EX_NOREDIRECTIONBITMAP`. Host `EDIT` inside a separate `WS_POPUP` window owned by the main `HWND`, shown only while Tab 4 or Tab 5 is active and hidden (`SW_HIDE`) immediately on tab switch or collapse.
 5. **Passive and hidden modes:** Use `ShowWindow(SW_HIDE)` in `Disabled` and `Fullscreen-Hidden` states. Return `HTCLIENT` from `WM_NCHITTEST` inside interactive pill/card areas.
 
-## 4. Event-Driven Fullscreen Detection (Zero Polling)
+## 4. Event-Driven Fullscreen Detection and Z-Order (Zero Polling)
 
-Register two out-of-context hooks at startup (and unhook cleanly on shutdown):
+Register three out-of-context hooks at startup (and unhook cleanly on shutdown):
 - `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(win_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)`
 - `SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, None, Some(win_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)`
-- Also re-evaluate on `WM_DISPLAYCHANGE`.
+- `SetWinEventHook(EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND, None, Some(win_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)`
+- Also re-evaluate on `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and `WM_POWERBROADCAST` resume.
 
-### Two-Stage Check
-1. **OS notification state:** Call `SHQueryUserNotificationState`. If it returns `QUNS_BUSY`, `QUNS_RUNNING_D3D_FULL_SCREEN`, or `QUNS_PRESENTATION_MODE`, transition to `Fullscreen-Hidden`.
-2. **Borderless fullscreen check:** For the foreground `HWND`:
-   - Ignore Robi's own window, shell windows (`Progman`, `WorkerW`, `Shell_TrayWnd`, `Windows.UI.Core.CoreWindow` desktop hosts), and cloaked windows (`DwmGetWindowAttribute` with `DWMWA_CLOAKED != 0`).
-   - Compare `GetWindowRect(fg_hwnd)` against `MONITORINFO.rcMonitor` of the monitor hosting Robi. If the foreground window covers the entire monitor bounds on the same display, transition to `Fullscreen-Hidden`.
-   - Restore to `Collapsed` the moment neither stage matches.
+### Pure Classifier Rules
+1. Ignore Robi's own `HWND`, minimized (`IsIconic`), cloaked (`DWMWA_CLOAKED != 0`), shell windows (`Progman`, `WorkerW`, `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, `Windows.UI.Core.CoreWindow`), and windows on a different monitor from Robi.
+2. Honor `QUNS_RUNNING_D3D_FULL_SCREEN` and `QUNS_PRESENTATION_MODE` when the foreground window is on Robi's monitor.
+3. Never hide for maximized windows (`IsZoomed(fg) == TRUE`), including borderless Chromium/Electron windows and auto-hide taskbar setups.
+4. Measure visible frame bounds via `DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, ...)` (falling back to `GetWindowRect` only if DWM fails) so invisible ~`8 px` resize shadows do not trigger false positives.
+5. Do not hide solely on `QUNS_BUSY` when the foreground window is zoomed or has standard framing (`WS_CAPTION` / `WS_THICKFRAME`).
+6. Honor the `hide_in_fullscreen` toggle (default `true`, configurable from the tray menu).
+
+### Event-Driven `HWND_TOPMOST` Re-Assertion
+- Every `SetWindowPos` resize/reposition passes `HWND_TOPMOST` (never dropping Z-order).
+- When visible (not `Disabled`, `FullscreenHidden`, or `AutoHidden`), re-assert `SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)` on foreground/move/minimize-restore events, fullscreen exit, display/DPI change, and system resume. Zero timers, zero `WM_WINDOWPOSCHANGING` loops, and zero Admin/`uiAccess`.
 
 ## 5. Hybrid-GPU-Safe Hardware Querying
 

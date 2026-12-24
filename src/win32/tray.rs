@@ -28,6 +28,7 @@ pub const IDM_IDLE_COMPACT: u32 = 1004;
 pub const IDM_IDLE_HAIRLINE: u32 = 1005;
 pub const IDM_IDLE_AUTOHIDE: u32 = 1006;
 pub const IDM_TOGGLE_AUTOSTART: u32 = 1007;
+pub const IDM_TOGGLE_HIDE_FULLSCREEN: u32 = 1008;
 
 const TRAY_ICON_ID: u32 = 1;
 
@@ -105,6 +106,7 @@ impl TrayIcon {
         is_disabled: bool,
         is_expanded: bool,
         idle_style: IdleStyle,
+        hide_in_fullscreen: bool,
         autostart_enabled: bool,
     ) -> u32 {
         // SAFETY: Creating an unattached popup menu has no preconditions.
@@ -119,6 +121,7 @@ impl TrayIcon {
         let compact_label = wide_null("Idle: Compact");
         let hairline_label = wide_null("Idle: Hairline");
         let autohide_label = wide_null("Idle: Auto-Hide");
+        let hide_fs_label = wide_null("Hide in fullscreen");
         let autostart_label = wide_null("Start with Windows");
         let exit_label = wide_null("Exit Robi");
 
@@ -158,6 +161,12 @@ impl TrayIcon {
                 PCWSTR(autohide_label.as_ptr()),
             );
             let _ = AppendMenuW(menu.raw(), MF_SEPARATOR, 0, None);
+            let _ = AppendMenuW(
+                menu.raw(),
+                chk(hide_in_fullscreen),
+                IDM_TOGGLE_HIDE_FULLSCREEN as usize,
+                PCWSTR(hide_fs_label.as_ptr()),
+            );
             let _ = AppendMenuW(
                 menu.raw(),
                 chk(autostart_enabled),

@@ -15,9 +15,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, GetWindowTextLengthW, GetWindowTextW,
     PostMessageW, RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
     ShowWindow, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_CHANGE, ES_AUTOHSCROLL, GWLP_WNDPROC,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE,
-    WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_KEYDOWN, WM_SETFONT, WNDCLASSEXW, WNDPROC, WS_CHILD,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE,
+    WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_KEYDOWN, WM_SETFONT, WNDCLASSEXW,
+    WNDPROC, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use super::guards::{OwnedHbrush, OwnedHfont, OwnedHwnd};
@@ -222,20 +222,20 @@ impl EditPopup {
         let h = (screen_rect.bottom - screen_rect.top).max(16);
         let pad_y = (h - 20).max(0) / 2;
 
-        let mut flags = SWP_NOZORDER;
-        if !focus {
-            flags |= SWP_NOACTIVATE;
-        }
-        // SAFETY: Repositions owned popup host and fills inner EDIT cleanly.
+        // SAFETY: Repositions owned popup host above browsers and fills inner EDIT cleanly.
         unsafe {
             let _ = SetWindowPos(
                 self.host.raw(),
-                None,
+                Some(HWND_TOPMOST),
                 screen_rect.left,
                 screen_rect.top,
                 w,
                 h,
-                flags,
+                if focus {
+                    Default::default()
+                } else {
+                    SWP_NOACTIVATE
+                },
             );
             let _ = SetWindowPos(
                 self.edit,
