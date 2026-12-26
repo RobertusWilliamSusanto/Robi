@@ -1,5 +1,6 @@
 pub mod ai_translate;
 pub mod currency;
+pub mod gaming_hud;
 pub mod hardware;
 pub mod pomodoro;
 pub mod quick_controls;

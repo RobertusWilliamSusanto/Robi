@@ -24,6 +24,7 @@ Enable only the exact features listed below to keep compile times fast and binar
 | Networking (WinHTTP) | `WinHttpOpen`, `WinHttpConnect`, `WinHttpOpenRequest`, `WinHttpSendRequest`, `WinHttpReceiveResponse`, `WinHttpQueryHeaders`, `WinHttpQueryDataAvailable`, `WinHttpReadData`, `WinHttpSetTimeouts`, `WinHttpCloseHandle` | `Win32_Networking_WinHttp` |
 | Secrets (DPAPI) | `CryptProtectData`, `CryptUnprotectData`, `LocalFree` | `Win32_Security_Cryptography`, `Win32_System_Memory` |
 | Storage, Clipboard, Audio & Autostart | `MoveFileExW`, `OpenClipboard`, `SetClipboardData`, `ShellExecuteW`, `PlaySoundW`, `RegOpenKeyExW`, `RegSetValueExW`, `RegDeleteValueW` | `Win32_Storage_FileSystem`, `Win32_System_DataExchange`, `Win32_Media_Audio`, `Win32_System_Registry` |
+| Gaming Mode (Notification Peek, Stage 3) | `UserNotificationListener`, `UserNotification`, `NotificationBinding`, `AdaptiveNotificationText`, `KnownNotificationBindings`, `AppInfo`, `AppDisplayInfo`, `TypedEventHandler` | `UI_Notifications_Management`, `ApplicationModel`, `Foundation_Collections` (Stage 2 adds zero crate features) |
 
 For OS version detection (`RtlGetVersion`), call `ntdll.dll` directly via a minimal `extern "system"` declaration so no extra crate is needed.
 
@@ -49,6 +50,7 @@ Returning `HTTRANSPARENT` from `WM_NCHITTEST` passes mouse clicks only to siblin
 3. **Window styles:** Main `HWND` uses `WS_POPUP` with extended styles `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`. Keep `WS_EX_NOACTIVATE` while collapsed (and during Pomodoro auto-expand alerts). Clear `WS_EX_NOACTIVATE` and call `SetForegroundWindow` when expanding via hotkey or explicit click so `Esc`, `1` to `5`, and `Tab` work reliably; restore `WS_EX_NOACTIVATE` on collapse.
 4. **Owned popup `EDIT` (Phase 4):** Never attach a GDI child `EDIT` onto `WS_EX_NOREDIRECTIONBITMAP`. Host `EDIT` inside a separate `WS_POPUP` window owned by the main `HWND`, shown only while Tab 4 or Tab 5 is active and hidden (`SW_HIDE`) immediately on tab switch or collapse.
 5. **Passive and hidden modes:** Use `ShowWindow(SW_HIDE)` in `Disabled` and `Fullscreen-Hidden` states. Return `HTCLIENT` from `WM_NCHITTEST` inside interactive pill/card areas.
+6. **Gaming Mode click-through (`GamingHud`):** Toggle `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST` (preserving `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW`) and immediately call `SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)` whenever `WS_EX_TRANSPARENT` flips so Windows updates cross-process hit-testing reliably. Legacy Direct3D Exclusive Fullscreen bypasses DWM and cannot be overlaid without DLL injection.
 
 ## 4. Event-Driven Fullscreen Detection and Z-Order (Zero Polling)
 
@@ -65,6 +67,7 @@ Register three out-of-context hooks at startup (and unhook cleanly on shutdown):
 4. Measure visible frame bounds via `DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, ...)` (falling back to `GetWindowRect` only if DWM fails) so invisible ~`8 px` resize shadows do not trigger false positives.
 5. Do not hide solely on `QUNS_BUSY` when the foreground window is zoomed or has standard framing (`WS_CAPTION` / `WS_THICKFRAME`).
 6. Honor the `hide_in_fullscreen` toggle (default `true`, configurable from the tray menu).
+7. When `gaming.enabled == true` and a fullscreen or borderless app is active on Robi's monitor, bypass `FullscreenHidden` and enter `GamingHud`.
 
 ### Event-Driven `HWND_TOPMOST` Re-Assertion
 - Every `SetWindowPos` resize/reposition passes `HWND_TOPMOST` (never dropping Z-order).
@@ -79,9 +82,22 @@ All queries run strictly inside the Hardware tab worker thread and stop immediat
 | CPU % | `GetSystemTimes(idle, kernel, user)` | Subtract previous sample; `1 - delta_idle / (delta_kernel + delta_user)` |
 | RAM | `GlobalMemoryStatusEx` | Zero-cost kernel snapshot (`ullTotalPhys`, `ullAvailPhys`, `dwMemoryLoad`) |
 | GPU % | `PdhOpenQueryW` + `PdhAddEnglishCounterW("\\GPU Engine(*)\\Utilization Percentage")` + `PdhCollectQueryData` + `PdhGetFormattedCounterArrayW` | Passive OS counter read (never opens NVML/CUDA/DXGI on dGPU). Mandatory **2-sample warm-up** (`PdhCollectQueryData` twice before displaying `%`), handle `PDH_MORE_DATA` dynamic buffer resizing, and aggregate safely per adapter LUID / engine type (take max engine bucket per adapter, clamped to `100%`; never blindly sum all engines past `100%`) |
+| VRAM (Dedicated) | `PdhAddEnglishCounterW("\\GPU Adapter Memory(*)\\Dedicated Usage")` | Passive optional OS counter; take max adapter LUID bytes and format as GiB (`x.xG`). No NVML, no Admin, no dGPU wake |
 | Battery (optional) | `GetSystemPowerStatus` | `BatteryLifePercent`, `ACLineStatus`; hide chip when `BatteryFlag == 128` (no battery) |
 | NPU (optional) | Attempt `PdhAddEnglishCounterW("\\NPU Engine(*)\\Utilization Percentage")` | Optional best-effort; silently hide badge if counter is absent |
 | Top 5 Processes | `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` + `Process32FirstW`/`NextW` + `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetProcessTimes` + `K32GetProcessMemoryInfo` | Skip PID `0` and `4` for user CPU/RAM deltas; access-denied system processes report `0%` without failing snapshot |
+
+`GamingHud` polls only `GlobalMemoryStatusEx` plus PDH (`GPU Engine` and `GPU Adapter Memory`) and skips `ToolHelp` process enumeration.
+
+### 5.1 Gaming Mode Notification Peek (Sender-Only, Stage 3)
+
+Run `Windows.UI.Notifications.Management.UserNotificationListener` strictly on an isolated COM MTA worker thread so RPC latency never blocks the PDH hardware worker tick:
+1. Call `UserNotificationListener::Current()` and `RequestAccessAsync()`.
+2. Try subscribing to `NotificationChanged` (wrapped in an RAII guard that calls `RemoveNotificationChanged` on drop).
+3. **Empirical Windows 11 unpackaged behavior (build 26200):** Without MSIX or Sparse Package identity, `NotificationChanged` fails with `0x80070490` (`ERROR_NOT_FOUND`), while `GetNotificationsAsync(NotificationKinds::Toast)` succeeds when `RequestAccessAsync() == Allowed`. On `0x80070490`, fall back to an active-`GamingHud`-only 1s `GetNotificationsAsync(Toast)` ID-diff on the isolated MTA worker (snapshot existing IDs on entry; zero polling when Gaming Mode is OFF).
+4. **Burst coalescing:** If multiple new toast IDs appear in one 1s diff, show only the newest toast (optional `(+N)` suffix when count > 1) and reset `IDT_GAMING_NOTIF_REVERT` (`3500 ms`). Do not queue toasts sequentially.
+5. **Strict privacy fallback:** Read only `AppInfo().DisplayInfo().DisplayName()` and `GetBinding(ToastGeneric).GetTextElements()[0].Text()`. Never read `GetTextElements()[1]` (message body). If both app name and title are unavailable or empty, skip the toast silently.
+6. **Graceful degradation:** If `RequestAccessAsync() != Allowed`, disable notification peek, show a subtle hint in Tab 2/Tray linking `ms-settings:privacy-notifications`, and keep the static Gaming HUD running.
 
 ### Safe End Task Guardrails
 Before displaying an enabled **End** button (and re-checking immediately before termination):
@@ -127,7 +143,7 @@ Call `MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)` -> `GetMonitorInfoW` (`
 
 ### Quick Controls URI Allowlist (`open_settings_uri`)
 Exact-string match only (rejects query strings, control characters, and arbitrary paths):
-`ms-settings:`, `ms-settings:network-wifi`, `ms-settings:bluetooth`, `ms-settings:network-airplanemode`, `ms-settings:batterysaver`, `ms-settings:easeofaccess`, `ms-settings:camera`, `ms-settings:apps-volume`, `ms-settings:sound`.
+`ms-settings:`, `ms-settings:network-wifi`, `ms-settings:bluetooth`, `ms-settings:network-airplanemode`, `ms-settings:batterysaver`, `ms-settings:easeofaccess`, `ms-settings:camera`, `ms-settings:apps-volume`, `ms-settings:sound`, `ms-settings:privacy-notifications`.
 
 ## 7. External HTTP APIs and Error Handling
 

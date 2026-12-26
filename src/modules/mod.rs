@@ -1,6 +1,7 @@
 pub mod ai_translate;
 pub mod brightness;
 pub mod currency;
+pub mod gaming;
 pub mod hardware;
 pub mod pomodoro;
 pub mod quick_controls;
@@ -38,6 +39,22 @@ pub enum WorkerEvent {
     HardwareSnapshot {
         generation: u64,
         snapshot: HardwareSnapshot,
+    },
+    GamingMetrics {
+        generation: u64,
+        gpu_pct: Option<f32>,
+        vram_used_bytes: Option<u64>,
+        ram_load_pct: u32,
+    },
+    GamingNotification {
+        generation: u64,
+        app_name: String,
+        sender: String,
+        extra_count: usize,
+    },
+    GamingNotifyStatus {
+        generation: u64,
+        status: crate::win32::notifications::NotifyStatus,
     },
     ProcessTerminated {
         generation: u64,

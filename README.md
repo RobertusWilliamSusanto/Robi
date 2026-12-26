@@ -20,6 +20,12 @@ Robi (`robi.exe`) is a native Rust Dynamic Island utility for Windows 10 (2004+,
 5. **Quick Translate & Ask AI (`Ask`):** On-demand only on `Enter`. Includes lazy inline onboarding, Windows DPAPI encrypted key storage, 3-layer quota and anti-trap guardrails, and optional local Ollama (`http://localhost:11434/v1/chat/completions`).
 - **Robi Eyes:** Capsule mascot in the collapsed pill with 5 states (`Open`, `Blink`, `Happy` green arcs on break, `Focus` orange, `Sleepy` lines after 10s idle).
 
+## Gaming Mode
+Toggle Gaming Mode via `Ctrl+Alt+G`, the System Tray menu, or the compact `Gaming` chip inside Tab 2 (`Hardware`). On the desktop, Robi stays collapsed at `0.0%` CPU and shows a brief `Gaming ON` / `Gaming OFF` indicator pill when toggled.
+- **Static click-through HUD:** When Gaming Mode is armed and a fullscreen or borderless app holds focus, Robi enters `GamingHud` (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST`) so clicks pass straight through. It displays `GPU xx% • VRAM x.xG • RAM xx%` at 1x/second using passive PDH counters (`top_center` or `top_right` configurable) and stops all polling when toggled OFF or back on desktop.
+- **Sender-only notification peek:** During `GamingHud`, new toast notifications morph the pill for `3.5 s` to `● <App> • <Sender>` with zero message body, zero sound, and optional `notify_app_allowlist` filtering in `config.json`. Requires Windows **Settings -> Privacy & security -> Notifications -> Notification access** turned ON; if denied, Robi disables only the peek and shows a Privacy Settings link in Tab 2/Tray while keeping the HUD running.
+- **Fullscreen compatibility:** Overlays Borderless Fullscreen and DX12/Flip-Model games cleanly. Legacy Direct3D Exclusive Fullscreen bypasses DWM and cannot be overlaid without DLL injection (out of scope).
+
 ## OLED-Safe Idle Modes and System Tray
 Right-click the System Tray icon to switch:
 - **Idle: Compact** (default `180 x 28` DIP pill with Robi Eyes).
@@ -59,6 +65,7 @@ To run 100% offline instead, click **Use local Ollama (offline)** with Ollama li
 | Global | `Ctrl+Alt+Space` | Expand or collapse pill |
 | Global | `Ctrl+Alt+Shift+R` | Instant Sleep / Wake toggle |
 | Global | `Ctrl+Alt+Q` | Expand directly to `Ask` and focus input |
+| Global | `Ctrl+Alt+G` | Arm or disarm Gaming Mode |
 | Expanded | `Esc` | Collapse pill |
 | Expanded | `1` to `5` | Switch tabs (outside text input) |
 | Expanded | `Tab` / `Shift+Tab` | Cycle tabs |

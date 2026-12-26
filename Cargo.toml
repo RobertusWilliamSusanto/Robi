@@ -1,6 +1,6 @@
 [package]
 name = "robi"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 
@@ -12,6 +12,7 @@ path = "src/main.rs"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 windows = { version = "0.101", features = [
+    "ApplicationModel",
     "Devices_Radios",
     "Foundation_Collections",
     "Foundation_Numerics",
@@ -55,6 +56,7 @@ windows = { version = "0.101", features = [
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    "UI_Notifications_Management",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }

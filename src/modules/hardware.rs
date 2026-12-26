@@ -58,6 +58,7 @@ pub struct HardwareSnapshot {
     pub ram_load_pct: u32,
     pub gpu_pct: Option<f32>,
     pub npu_pct: Option<f32>,
+    pub vram_used_bytes: Option<u64>,
     pub battery: Option<BatteryInfo>,
     pub top_processes: Vec<ProcessRow>,
 }
@@ -74,6 +75,9 @@ enum HardwareCmd {
     Sample {
         generation: u64,
         sort: ProcessSort,
+    },
+    GamingSample {
+        generation: u64,
     },
     Terminate {
         generation: u64,
@@ -112,7 +116,24 @@ impl HardwareState {
         self.worker_tx = Some(tx);
 
         thread::spawn(move || {
-            worker_loop(rx, cancel_worker, notifier, queue, gen, sort);
+            worker_loop(rx, cancel_worker, notifier, queue, gen, sort, false);
+        });
+    }
+
+    pub fn open_gaming(&mut self, notifier: UiNotifier, queue: WorkerEventQueue) {
+        self.close_tab();
+        self.generation = self.generation.wrapping_add(1);
+        let gen = self.generation;
+        let sort = self.sort;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        self.cancel = Some(cancel);
+
+        let (tx, rx) = mpsc::channel::<HardwareCmd>();
+        self.worker_tx = Some(tx);
+
+        thread::spawn(move || {
+            worker_loop(rx, cancel_worker, notifier, queue, gen, sort, true);
         });
     }
 
@@ -132,6 +153,14 @@ impl HardwareState {
             let _ = tx.send(HardwareCmd::Sample {
                 generation: self.generation,
                 sort: self.sort,
+            });
+        }
+    }
+
+    pub fn request_gaming_sample(&self) {
+        if let Some(tx) = &self.worker_tx {
+            let _ = tx.send(HardwareCmd::GamingSample {
+                generation: self.generation,
             });
         }
     }
@@ -299,6 +328,15 @@ pub fn aggregate_pdh_engine_pct(samples: &[PdhEngineSample]) -> Option<f32> {
         .map(|v| v.clamp(0.0, 100.0) as f32)
 }
 
+/// Picks the largest dedicated VRAM usage across adapter LUIDs so hybrid iGPU/dGPU never double-counts.
+pub fn aggregate_pdh_vram_bytes(samples: &[PdhEngineSample]) -> Option<u64> {
+    samples
+        .iter()
+        .filter(|s| s.utilization_pct.is_finite() && s.utilization_pct >= 0.0)
+        .map(|s| s.utilization_pct as u64)
+        .max()
+}
+
 pub fn compute_process_cpu_pct(delta_proc: u64, delta_sys_total: u64) -> f32 {
     if delta_sys_total == 0 {
         return 0.0;
@@ -394,39 +432,65 @@ fn worker_loop(
     queue: WorkerEventQueue,
     initial_gen: u64,
     initial_sort: ProcessSort,
+    gaming_only: bool,
 ) {
     let own_pid = current_pid();
     // PDH query lives strictly on this worker thread and closes via PdhQueryGuard on exit.
     let mut pdh = PdhHardwareQuery::open();
-    let mut prev_sys = read_system_times();
+    let mut prev_sys = if gaming_only {
+        None
+    } else {
+        read_system_times()
+    };
     let mut prev_procs: HashMap<(u32, u64), u64> = HashMap::new();
 
-    // Baseline sample (CPU/GPU show --% until tick #2 completes warm-up without blocking UI).
-    let raw_procs = enumerate_processes(own_pid);
-    let rows = update_process_deltas(&mut prev_procs, &raw_procs, 0, own_pid);
-    let ram = read_ram_info().unwrap_or_default();
-    queue.push(WorkerEvent::HardwareSnapshot {
-        generation: initial_gen,
-        snapshot: HardwareSnapshot {
-            cpu_pct: None,
-            ram_used_bytes: ram.used_bytes,
-            ram_total_bytes: ram.total_bytes,
-            ram_load_pct: ram.load_pct,
+    if gaming_only {
+        // Dedicated Usage is instantaneous; GPU % stays None until tick #2 completes PDH warm-up.
+        let vram_used_bytes = pdh
+            .as_mut()
+            .and_then(|q| q.collect_gaming().1)
+            .as_deref()
+            .and_then(aggregate_pdh_vram_bytes);
+        let ram = read_ram_info().unwrap_or_default();
+        queue.push(WorkerEvent::GamingMetrics {
+            generation: initial_gen,
             gpu_pct: None,
-            npu_pct: None,
-            battery: read_battery_info(),
-            top_processes: select_top_processes(rows, initial_sort, TOP_PROCESS_COUNT),
-        },
-    });
-    notifier.notify_worker_event();
+            vram_used_bytes,
+            ram_load_pct: ram.load_pct,
+        });
+        notifier.notify_worker_event();
+    } else {
+        // Baseline sample (CPU/GPU show --% until tick #2 completes warm-up without blocking UI).
+        let raw_procs = enumerate_processes(own_pid);
+        let rows = update_process_deltas(&mut prev_procs, &raw_procs, 0, own_pid);
+        let ram = read_ram_info().unwrap_or_default();
+        queue.push(WorkerEvent::HardwareSnapshot {
+            generation: initial_gen,
+            snapshot: HardwareSnapshot {
+                cpu_pct: None,
+                ram_used_bytes: ram.used_bytes,
+                ram_total_bytes: ram.total_bytes,
+                ram_load_pct: ram.load_pct,
+                gpu_pct: None,
+                npu_pct: None,
+                vram_used_bytes: None,
+                battery: read_battery_info(),
+                top_processes: select_top_processes(rows, initial_sort, TOP_PROCESS_COUNT),
+            },
+        });
+        notifier.notify_worker_event();
+    }
 
     while let Ok(cmd) = rx.recv() {
         if cancel.load(Ordering::Acquire) {
             break;
         }
-        // Always drain stale Sample commands while preserving any explicit Terminate command.
+        // Always drain stale Sample/GamingSample commands while preserving explicit Terminate.
         let mut active_cmd = cmd;
-        if matches!(active_cmd, HardwareCmd::Sample { .. }) {
+        if matches!(
+            active_cmd,
+            HardwareCmd::Sample { .. } | HardwareCmd::GamingSample { .. }
+        ) {
             loop {
                 match rx.try_recv() {
                     Ok(next @ HardwareCmd::Terminate { .. }) => {
@@ -456,12 +520,17 @@ fn worker_loop(
                 };
                 prev_sys = curr_sys;
 
-                let (gpu_samples, npu_samples) = pdh
+                let (gpu_pct, npu_pct, vram_used_bytes) = pdh
                     .as_mut()
-                    .map(PdhHardwareQuery::collect)
-                    .unwrap_or((None, None));
-                let gpu_pct = gpu_samples.as_deref().and_then(aggregate_pdh_engine_pct);
-                let npu_pct = npu_samples.as_deref().and_then(aggregate_pdh_engine_pct);
+                    .map(|q| {
+                        let s = q.collect();
+                        (
+                            s.gpu.as_deref().and_then(aggregate_pdh_engine_pct),
+                            s.npu.as_deref().and_then(aggregate_pdh_engine_pct),
+                            s.vram.as_deref().and_then(aggregate_pdh_vram_bytes),
+                        )
+                    })
+                    .unwrap_or((None, None, None));
 
                 let ram = read_ram_info().unwrap_or_default();
                 let raw_procs = enumerate_processes(own_pid);
@@ -477,9 +546,27 @@ fn worker_loop(
                         ram_load_pct: ram.load_pct,
                         gpu_pct,
                         npu_pct,
+                        vram_used_bytes,
                         battery: read_battery_info(),
                         top_processes: select_top_processes(rows, sort, TOP_PROCESS_COUNT),
                     },
+                });
+                notifier.notify_worker_event();
+            }
+            HardwareCmd::GamingSample { generation } => {
+                let (gpu_samples, vram_samples) = pdh
+                    .as_mut()
+                    .map(PdhHardwareQuery::collect_gaming)
+                    .unwrap_or((None, None));
+                let gpu_pct = gpu_samples.as_deref().and_then(aggregate_pdh_engine_pct);
+                let vram_used_bytes = vram_samples.as_deref().and_then(aggregate_pdh_vram_bytes);
+                let ram = read_ram_info().unwrap_or_default();
+
+                queue.push(WorkerEvent::GamingMetrics {
+                    generation,
+                    gpu_pct,
+                    vram_used_bytes,
+                    ram_load_pct: ram.load_pct,
                 });
                 notifier.notify_worker_event();
             }
@@ -581,6 +668,37 @@ mod tests {
         ];
         assert_eq!(aggregate_pdh_engine_pct(&over), Some(100.0));
         assert_eq!(aggregate_pdh_engine_pct(&[]), None);
+    }
+
+    #[test]
+    fn vram_aggregation_picks_max_luid_and_ignores_invalid() {
+        assert_eq!(aggregate_pdh_vram_bytes(&[]), None);
+        let samples = vec![
+            PdhEngineSample {
+                instance_name: "luid_0x00000000_0x00011854_phys_0".into(),
+                utilization_pct: 268_312_576.0,
+            },
+            PdhEngineSample {
+                instance_name: "luid_0x00000000_0x00013897_phys_0".into(),
+                utilization_pct: 4_294_967_296.0,
+            },
+            PdhEngineSample {
+                instance_name: "bad_nan".into(),
+                utilization_pct: f64::NAN,
+            },
+            PdhEngineSample {
+                instance_name: "bad_neg".into(),
+                utilization_pct: -10.0,
+            },
+        ];
+        assert_eq!(aggregate_pdh_vram_bytes(&samples), Some(4_294_967_296));
+        assert_eq!(
+            aggregate_pdh_vram_bytes(&[PdhEngineSample {
+                instance_name: "only_nan".into(),
+                utilization_pct: f64::NAN,
+            }]),
+            None
+        );
     }
 
     #[test]

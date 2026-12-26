@@ -24,9 +24,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, GetSystemMetrics, GetWindowLongPtrW, LoadCursorW, LoadImageW,
     RegisterClassExW, SetWindowLongPtrW, SetWindowPos, SystemParametersInfoW, GWL_EXSTYLE, HICON,
     HWND_TOPMOST, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR, LR_SHARED, SM_CXICON, SM_CXSMICON,
-    SM_CYICON, SM_CYSMICON, SPI_GETCLIENTAREAANIMATION, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SM_CYICON, SM_CYSMICON, SPI_GETCLIENTAREAANIMATION, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use super::guards::{OwnedHicon, OwnedHwnd};
@@ -52,6 +53,8 @@ pub const IDT_BRIGHTNESS_DEBOUNCE: usize = 7;
 pub const IDT_HW_POLL: usize = 8;
 pub const IDT_IDLE_STYLE: usize = 9;
 pub const IDT_HOVER_LEAVE: usize = 10;
+pub const IDT_GAMING_NOTIF_REVERT: usize = 11;
+pub const IDT_GAMING_FEEDBACK: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonitorLayout {
@@ -240,6 +243,7 @@ pub fn is_allowed_settings_uri(uri: &str) -> bool {
             | "ms-settings:camera"
             | "ms-settings:apps-volume"
             | "ms-settings:sound"
+            | "ms-settings:privacy-notifications"
     )
 }
 
@@ -373,6 +377,37 @@ pub fn compute_pill_rect_shifted(
     }
 }
 
+/// Positions the static `GamingHud` pill at top-center or top-right of the active monitor.
+pub fn compute_gaming_hud_rect(
+    layout: MonitorLayout,
+    width_dip: f32,
+    height_dip: f32,
+    top_offset_dip: f32,
+    top_right: bool,
+) -> RECT {
+    if !top_right {
+        return compute_pill_rect(layout, width_dip, height_dip, top_offset_dip);
+    }
+    let w = (width_dip * layout.dpi_scale).round() as i32;
+    let h = (height_dip * layout.dpi_scale).round() as i32;
+    let top_gap = (top_offset_dip * layout.dpi_scale).round() as i32;
+    let right_margin = (12.0 * layout.dpi_scale).round() as i32;
+    let base_top = if layout.rc_work.top > layout.rc_monitor.top {
+        layout.rc_work.top
+    } else {
+        layout.rc_monitor.top
+    };
+    let right = layout.rc_monitor.right - right_margin;
+    let left = right - w;
+    let top = base_top + top_gap;
+    RECT {
+        left,
+        top,
+        right,
+        bottom: top + h,
+    }
+}
+
 /// Re-asserts topmost Z-order without moving, resizing, or activating the window.
 pub fn assert_topmost(hwnd: HWND) {
     // SAFETY: Re-asserts HWND_TOPMOST on our own live UI-thread window without stealing focus.
@@ -397,6 +432,29 @@ pub fn set_no_activate(hwnd: HWND, no_activate: bool) {
     if next != ex {
         // SAFETY: Setting WS_EX_NOACTIVATE on our own top-level HWND is valid on the UI thread.
         unsafe { SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next) };
+    }
+}
+
+/// Toggles `WS_EX_TRANSPARENT` and flushes frame state via `SWP_FRAMECHANGED` for cross-process click-through.
+pub fn set_click_through(hwnd: HWND, click_through: bool) {
+    // SAFETY: hwnd is a valid window owned by this thread.
+    let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) };
+    let flag = WS_EX_TRANSPARENT.0 as isize;
+    let next = if click_through { ex | flag } else { ex & !flag };
+    if next != ex {
+        // SAFETY: Updating extended style and flushing SWP_FRAMECHANGED on our UI-thread HWND.
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
     }
 }
 
@@ -513,6 +571,42 @@ mod tests {
     }
 
     #[test]
+    fn positions_gaming_hud_center_and_top_right() {
+        let l100 = MonitorLayout::default();
+        let center = compute_gaming_hud_rect(l100, 248.0, 26.0, 6.0, false);
+        assert_eq!(
+            (center.left, center.top, center.right, center.bottom),
+            (836, 6, 1084, 32)
+        );
+        let right = compute_gaming_hud_rect(l100, 248.0, 26.0, 6.0, true);
+        assert_eq!(
+            (right.left, right.top, right.right, right.bottom),
+            (1660, 6, 1908, 32)
+        );
+
+        let l150 = MonitorLayout {
+            rc_monitor: RECT {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            rc_work: RECT {
+                left: 0,
+                top: 40,
+                right: 1920,
+                bottom: 1080,
+            },
+            dpi_scale: 1.5,
+        };
+        let r150 = compute_gaming_hud_rect(l150, 248.0, 26.0, 6.0, true);
+        assert_eq!(r150.right, 1920 - 18);
+        assert_eq!(r150.right - r150.left, 372);
+        assert_eq!(r150.bottom - r150.top, 39);
+        assert_eq!(r150.top, 49);
+    }
+
+    #[test]
     fn settings_uri_allowlist_is_exact() {
         let allowed = [
             "ms-settings:",
@@ -524,6 +618,7 @@ mod tests {
             "ms-settings:camera",
             "ms-settings:apps-volume",
             "ms-settings:sound",
+            "ms-settings:privacy-notifications",
         ];
         for uri in allowed {
             assert!(is_allowed_settings_uri(uri), "expected allowed: {uri}");

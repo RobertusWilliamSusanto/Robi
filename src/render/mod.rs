@@ -117,7 +117,8 @@ impl ExpandedHitZones {
                     .as_ref()
                     .map(|s| s.top_processes.len())
                     .unwrap_or(0);
-                if let Some(a) = self.hardware.hit_test(x_dip, y_dip, row_count) {
+                let show_hint = state.gaming.notify_denied && state.hardware.status_msg.is_none();
+                if let Some(a) = self.hardware.hit_test(x_dip, y_dip, row_count, show_hint) {
                     return HoverTarget::Hardware(a);
                 }
             }
@@ -388,6 +389,37 @@ impl Renderer {
         let ctx = &self.pipeline.d2d_context;
         let s = self.dpi_scale;
 
+        // Static click-through GamingHud pill (no animations, no eye timers).
+        if state.mode == AppMode::GamingHud {
+            let w_px = views::gaming_hud::GAMING_HUD_W_DIP * s;
+            let h_px = views::gaming_hud::GAMING_HUD_H_DIP * s;
+            let r_px = views::gaming_hud::GAMING_HUD_R_DIP * s;
+            self.pipeline.set_clip_rect_px(0.0, 0.0, w_px, h_px, r_px);
+            // SAFETY: Draws single static pill between BeginDraw and EndDraw.
+            unsafe {
+                ctx.BeginDraw();
+                ctx.Clear(Some(&rgba(0, 0, 0, 0.0)));
+                views::gaming_hud::draw(
+                    ctx,
+                    &self.pipeline.dwrite_factory,
+                    &self.formats.typography_tnum,
+                    &self.brush,
+                    &self.formats.caption_center,
+                    &state.gaming,
+                );
+                if let Err(e) = ctx.EndDraw(None, None) {
+                    return Err(RobiError::from_hr("EndDraw(GamingHud)", e));
+                }
+            }
+            if !self.pipeline.present_and_commit()? {
+                return Err(RobiError::HResult {
+                    context: "DXGI device lost",
+                    code: DXGI_ERROR_DEVICE_REMOVED.0,
+                });
+            }
+            return Ok(());
+        }
+
         // OLED Auto-Hide: 0 lit pixels, 0 Robi Eyes, 0 timers (invisible 180x4 hotzone).
         if state.mode == AppMode::Collapsed
             && state.collapsed_visual == CollapsedVisualState::AutoHidden
@@ -532,6 +564,36 @@ impl Renderer {
     ) {
         let ctx = &self.pipeline.d2d_context;
         let cy = (pill.top + pill.bottom) * 0.5;
+
+        // Brief desktop feedback pill when Gaming Mode is toggled outside fullscreen.
+        if let Some(msg) = state.gaming.desktop_feedback {
+            let dot = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
+                point: Vector2 {
+                    x: pill.left + 16.0,
+                    y: cy,
+                },
+                radiusX: 3.5,
+                radiusY: 3.5,
+            };
+            let dot_color = if state.gaming.enabled {
+                rgba(0x22, 0xC5, 0x5E, opacity)
+            } else {
+                rgba(0x6E, 0x6E, 0x78, opacity)
+            };
+            self.brush.SetColor(&dot_color);
+            ctx.FillEllipse(&dot, &self.brush);
+
+            self.brush.SetColor(&rgba(244, 244, 246, opacity));
+            draw_text(
+                ctx,
+                &self.brush,
+                msg,
+                DipRect::new(pill.left + 26.0, pill.top, pill.width() - 34.0, 28.0),
+                &self.formats.caption_center,
+            );
+            return;
+        }
+
         let cluster_w = EYE_W_DIP * 2.0 + EYE_GAP_DIP;
 
         let show_pomo_badge = state.config.general.show_pomodoro_minutes_collapsed
@@ -730,6 +792,8 @@ impl Renderer {
                     &self.formats.caption,
                     &self.formats.caption_center,
                     &state.hardware,
+                    state.gaming.enabled,
+                    state.gaming.notify_denied,
                     &self.hit_zones.hardware,
                     hov,
                     now,

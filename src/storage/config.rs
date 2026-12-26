@@ -17,6 +17,7 @@ pub struct AppConfig {
     pub schema_version: u32,
     pub general: GeneralConfig,
     pub hotkeys: HotkeysConfig,
+    pub gaming: GamingConfig,
     pub pomodoro: PomodoroConfig,
     pub currency: CurrencyConfig,
     pub ai: AiConfig,
@@ -28,6 +29,7 @@ impl Default for AppConfig {
             schema_version: 1,
             general: GeneralConfig::default(),
             hotkeys: HotkeysConfig::default(),
+            gaming: GamingConfig::default(),
             pomodoro: PomodoroConfig::default(),
             currency: CurrencyConfig::default(),
             ai: AiConfig::default(),
@@ -65,6 +67,7 @@ pub struct HotkeysConfig {
     pub toggle_expand: String,
     pub toggle_sleep: String,
     pub quick_ask: String,
+    pub toggle_gaming: String,
 }
 
 impl Default for HotkeysConfig {
@@ -73,6 +76,27 @@ impl Default for HotkeysConfig {
             toggle_expand: "Ctrl+Alt+Space".to_string(),
             toggle_sleep: "Ctrl+Alt+Shift+R".to_string(),
             quick_ask: "Ctrl+Alt+Q".to_string(),
+            toggle_gaming: "Ctrl+Alt+G".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct GamingConfig {
+    pub enabled: bool,
+    pub hud_position: String,
+    pub notify_peek_enabled: bool,
+    pub notify_app_allowlist: Vec<String>,
+}
+
+impl Default for GamingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hud_position: "top_center".to_string(),
+            notify_peek_enabled: true,
+            notify_app_allowlist: Vec::new(),
         }
     }
 }
@@ -170,15 +194,26 @@ mod tests {
         assert_eq!(cfg.currency.base, "USD");
         assert_eq!(cfg.currency.quote, "IDR");
         assert_eq!(cfg.currency.cache_ttl_minutes, 60);
+        assert_eq!(cfg.hotkeys.toggle_gaming, "Ctrl+Alt+G");
+        assert!(!cfg.gaming.enabled);
+        assert_eq!(cfg.gaming.hud_position, "top_center");
+        assert!(cfg.gaming.notify_peek_enabled);
+        assert!(cfg.gaming.notify_app_allowlist.is_empty());
 
         let json = serde_json::to_string(&cfg).unwrap();
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back, cfg);
 
-        // Missing fields fall back to defaults.
-        let partial: AppConfig = serde_json::from_str(r#"{"schema_version":1}"#).unwrap();
+        // Missing fields fall back to defaults (including legacy configs without gaming/toggle_gaming).
+        let partial: AppConfig = serde_json::from_str(
+            r#"{"schema_version":1,"hotkeys":{"toggle_expand":"Ctrl+Alt+Space"}}"#,
+        )
+        .unwrap();
         assert_eq!(partial.ai.provider, "gemini");
         assert_eq!(partial.currency.pinned_quotes, vec!["IDR", "EUR", "JPY"]);
+        assert_eq!(partial.hotkeys.toggle_gaming, "Ctrl+Alt+G");
+        assert!(!partial.gaming.enabled);
+        assert_eq!(partial.gaming.hud_position, "top_center");
     }
 
     #[test]

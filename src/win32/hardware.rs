@@ -119,12 +119,19 @@ pub fn read_battery_info() -> Option<BatteryInfo> {
     read_power_state().0
 }
 
-/// Passive OS-only PDH query for GPU (and optional NPU) utilization.
+/// Passive OS-only PDH query for GPU, optional VRAM, and optional NPU utilization.
 /// Never touches NVML, CUDA, or DXGI/D3D devices, so sleeping dGPUs stay in D3cold.
+pub struct PdhSampleSet {
+    pub gpu: Option<Vec<PdhEngineSample>>,
+    pub npu: Option<Vec<PdhEngineSample>>,
+    pub vram: Option<Vec<PdhEngineSample>>,
+}
+
 pub struct PdhHardwareQuery {
     query: PdhQueryGuard,
     gpu_counter: PDH_HCOUNTER,
     npu_counter: Option<PDH_HCOUNTER>,
+    vram_counter: Option<PDH_HCOUNTER>,
 }
 
 impl PdhHardwareQuery {
@@ -156,6 +163,15 @@ impl PdhHardwareQuery {
             unsafe { PdhAddEnglishCounterW(query.raw(), PCWSTR(npu_path.as_ptr()), 0, &mut npu_h) };
         let npu_counter = (npu_rc == ERROR_SUCCESS_U32).then_some(npu_h);
 
+        // Best-effort optional dedicated VRAM counter (bytes per adapter LUID, no dGPU wake).
+        let vram_path = wide_null(r"\GPU Adapter Memory(*)\Dedicated Usage");
+        let mut vram_h = PDH_HCOUNTER::default();
+        // SAFETY: Same live query handle; failure leaves vram_counter as None cleanly.
+        let vram_rc = unsafe {
+            PdhAddEnglishCounterW(query.raw(), PCWSTR(vram_path.as_ptr()), 0, &mut vram_h)
+        };
+        let vram_counter = (vram_rc == ERROR_SUCCESS_U32).then_some(vram_h);
+
         // Non-blocking warm-up sample #1 (mandatory before reading formatted rates).
         // SAFETY: Collects baseline sample into our live query.
         let _ = unsafe { PdhCollectQueryData(query.raw()) };
@@ -164,17 +180,36 @@ impl PdhHardwareQuery {
             query,
             gpu_counter,
             npu_counter,
+            vram_counter,
         })
     }
 
-    pub fn collect(&mut self) -> (Option<Vec<PdhEngineSample>>, Option<Vec<PdhEngineSample>>) {
+    pub fn collect(&mut self) -> PdhSampleSet {
+        // SAFETY: query handle is exclusively owned by self on the hardware worker thread.
+        if unsafe { PdhCollectQueryData(self.query.raw()) } != ERROR_SUCCESS_U32 {
+            return PdhSampleSet {
+                gpu: None,
+                npu: None,
+                vram: None,
+            };
+        }
+        PdhSampleSet {
+            gpu: read_counter_array(self.gpu_counter),
+            npu: self.npu_counter.and_then(read_counter_array),
+            vram: self.vram_counter.and_then(read_counter_array),
+        }
+    }
+
+    pub fn collect_gaming(
+        &mut self,
+    ) -> (Option<Vec<PdhEngineSample>>, Option<Vec<PdhEngineSample>>) {
         // SAFETY: query handle is exclusively owned by self on the hardware worker thread.
         if unsafe { PdhCollectQueryData(self.query.raw()) } != ERROR_SUCCESS_U32 {
             return (None, None);
         }
         let gpu = read_counter_array(self.gpu_counter);
-        let npu = self.npu_counter.and_then(read_counter_array);
-        (gpu, npu)
+        let vram = self.vram_counter.and_then(read_counter_array);
+        (gpu, vram)
     }
 }
 

@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use crate::modules::ai_translate::AiTranslateState;
 use crate::modules::brightness::BrightnessState;
 use crate::modules::currency::CurrencyState;
+use crate::modules::gaming::GamingState;
 use crate::modules::hardware::HardwareState;
 use crate::modules::pomodoro::PomodoroState;
 use crate::modules::quick_controls::QuickControlsState;
@@ -24,6 +25,7 @@ pub enum AppMode {
     Expanded,
     AnimatingCollapse,
     FullscreenHidden,
+    GamingHud,
     Disabled,
 }
 
@@ -99,6 +101,7 @@ pub struct AppState {
     pub config: AppConfig,
     pub pomodoro: PomodoroState,
     pub hardware: HardwareState,
+    pub gaming: GamingState,
     pub brightness: BrightnessState,
     pub quick: QuickControlsState,
     pub currency: CurrencyState,
@@ -112,6 +115,7 @@ impl AppState {
         let idle_style = IdleStyle::from_config_str(&cfg.general.idle_style);
         let currency = CurrencyState::from_config(&cfg.currency);
         let ai = AiTranslateState::from_config(&cfg.ai);
+        let gaming = GamingState::from_config(&cfg.gaming);
         Self {
             mode: AppMode::Collapsed,
             idle_style,
@@ -128,6 +132,7 @@ impl AppState {
             config: cfg,
             pomodoro: PomodoroState::default(),
             hardware: HardwareState::default(),
+            gaming,
             brightness: BrightnessState::default(),
             quick: QuickControlsState::default(),
             currency,

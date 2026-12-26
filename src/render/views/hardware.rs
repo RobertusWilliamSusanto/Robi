@@ -8,20 +8,26 @@ use crate::modules::hardware::{HardwareState, ProcessSort, TOP_PROCESS_COUNT};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HardwareAction {
+    ToggleGaming,
+    OpenNotifySettings,
     Sort(ProcessSort),
     EndRow(usize),
 }
 
 pub struct HardwareHitZones {
+    pub gaming_toggle: DipRect,
     pub sort_cpu: DipRect,
     pub sort_ram: DipRect,
+    pub notify_hint: DipRect,
     pub end_buttons: [DipRect; TOP_PROCESS_COUNT],
 }
 
 impl HardwareHitZones {
     pub fn compute() -> Self {
+        let gaming_toggle = DipRect::new(238.0, 124.0, 70.0, 20.0);
         let sort_cpu = DipRect::new(314.0, 124.0, 44.0, 20.0);
         let sort_ram = DipRect::new(360.0, 124.0, 44.0, 20.0);
+        let notify_hint = DipRect::new(16.0, 271.0, 388.0, 18.0);
 
         let mut end_buttons = [DipRect::new(0.0, 0.0, 0.0, 0.0); TOP_PROCESS_COUNT];
         for (i, slot) in end_buttons.iter_mut().enumerate() {
@@ -29,18 +35,32 @@ impl HardwareHitZones {
         }
 
         Self {
+            gaming_toggle,
             sort_cpu,
             sort_ram,
+            notify_hint,
             end_buttons,
         }
     }
 
-    pub fn hit_test(&self, x: f32, y: f32, row_count: usize) -> Option<HardwareAction> {
+    pub fn hit_test(
+        &self,
+        x: f32,
+        y: f32,
+        row_count: usize,
+        show_notify_hint: bool,
+    ) -> Option<HardwareAction> {
+        if self.gaming_toggle.contains(x, y) {
+            return Some(HardwareAction::ToggleGaming);
+        }
         if self.sort_cpu.contains(x, y) {
             return Some(HardwareAction::Sort(ProcessSort::Cpu));
         }
         if self.sort_ram.contains(x, y) {
             return Some(HardwareAction::Sort(ProcessSort::Ram));
+        }
+        if show_notify_hint && self.notify_hint.contains(x, y) {
+            return Some(HardwareAction::OpenNotifySettings);
         }
         for (i, rect) in self.end_buttons.iter().enumerate().take(row_count) {
             if rect.contains(x, y) {
@@ -66,6 +86,8 @@ pub unsafe fn draw(
     caption_fmt: &IDWriteTextFormat,
     caption_center_fmt: &IDWriteTextFormat,
     state: &HardwareState,
+    gaming_enabled: bool,
+    notify_denied: bool,
     zones: &HardwareHitZones,
     hovered: Option<HardwareAction>,
     now: Instant,
@@ -125,11 +147,15 @@ pub unsafe fn draw(
         alpha,
     );
 
-    // Card 3: GPU (passive PDH badge).
+    // Card 3: GPU (passive PDH % + dedicated VRAM when exposed).
     let gpu_pct = snap.and_then(|s| s.gpu_pct);
     let gpu_text = gpu_pct
         .map(|v| format!("{:.0}%", v.round()))
         .unwrap_or_else(|| "--%".to_string());
+    let gpu_sub = snap
+        .and_then(|s| s.vram_used_bytes)
+        .map(|b| format!("{:.1}G", b as f64 / (1024.0 * 1024.0 * 1024.0)))
+        .unwrap_or_else(|| "PDH".to_string());
     draw_metric_card(
         ctx,
         dwrite,
@@ -139,7 +165,7 @@ pub unsafe fn draw(
         caption_fmt,
         DipRect::new(x0 + (card_w + card_gap) * 2.0, card_y, card_w, card_h),
         "GPU",
-        Some("PDH"),
+        Some(&gpu_sub),
         &gpu_text,
         gpu_pct.unwrap_or(0.0) / 100.0,
         alpha,
@@ -178,6 +204,32 @@ pub unsafe fn draw(
         brush.SetColor(&rgba(168, 168, 179, alpha));
         draw_text(ctx, brush, &label, chip, caption_center_fmt);
     }
+
+    // Compact Gaming Mode toggle pill (between NPU chip and CPU|RAM sort chips).
+    let g_rect = zones.gaming_toggle;
+    let g_hov = hovered == Some(HardwareAction::ToggleGaming);
+    brush.SetColor(&if gaming_enabled {
+        rgba(
+            0x22,
+            0xC5,
+            0x5E,
+            if g_hov { 0.30 * alpha } else { 0.22 * alpha },
+        )
+    } else {
+        rgba(
+            255,
+            255,
+            255,
+            if g_hov { 0.09 * alpha } else { 0.04 * alpha },
+        )
+    });
+    ctx.FillRoundedRectangle(&g_rect.to_rounded(6.0), brush);
+    brush.SetColor(&if gaming_enabled {
+        rgba(244, 244, 246, alpha)
+    } else {
+        rgba(168, 168, 179, alpha)
+    });
+    draw_text(ctx, brush, "Gaming", g_rect, caption_center_fmt);
 
     draw_sort_chip(
         ctx,
@@ -287,6 +339,20 @@ pub unsafe fn draw(
             ctx,
             brush,
             msg,
+            DipRect::new(20.0, 271.0, 380.0, 18.0),
+            caption_fmt,
+        );
+    } else if notify_denied {
+        let hint_alpha = if hovered == Some(HardwareAction::OpenNotifySettings) {
+            alpha
+        } else {
+            0.85 * alpha
+        };
+        brush.SetColor(&rgba(0xEA, 0xB3, 0x08, hint_alpha));
+        draw_text(
+            ctx,
+            brush,
+            "Notification peek denied (open Privacy Settings)",
             DipRect::new(20.0, 271.0, 380.0, 18.0),
             caption_fmt,
         );
@@ -421,19 +487,47 @@ mod tests {
     #[test]
     fn hit_zones_do_not_overlap_and_respect_row_count() {
         let z = HardwareHitZones::compute();
+        assert!(z.gaming_toggle.right <= z.sort_cpu.left);
         assert!(z.sort_cpu.right <= z.sort_ram.left);
         assert_eq!(
-            z.hit_test(z.sort_ram.left + 5.0, z.sort_ram.top + 5.0, 5),
+            z.hit_test(
+                z.gaming_toggle.left + 5.0,
+                z.gaming_toggle.top + 5.0,
+                5,
+                false
+            ),
+            Some(HardwareAction::ToggleGaming)
+        );
+        assert_eq!(
+            z.hit_test(z.sort_ram.left + 5.0, z.sort_ram.top + 5.0, 5, false),
             Some(HardwareAction::Sort(ProcessSort::Ram))
         );
         assert_eq!(
-            z.hit_test(z.end_buttons[2].left + 5.0, z.end_buttons[2].top + 5.0, 5),
+            z.hit_test(
+                z.end_buttons[2].left + 5.0,
+                z.end_buttons[2].top + 5.0,
+                5,
+                false
+            ),
             Some(HardwareAction::EndRow(2))
         );
         // Row 4 is hidden when only 2 processes exist.
         assert_eq!(
-            z.hit_test(z.end_buttons[4].left + 5.0, z.end_buttons[4].top + 5.0, 2),
+            z.hit_test(
+                z.end_buttons[4].left + 5.0,
+                z.end_buttons[4].top + 5.0,
+                2,
+                false
+            ),
             None
+        );
+        assert_eq!(
+            z.hit_test(z.notify_hint.left + 5.0, z.notify_hint.top + 5.0, 5, false),
+            None
+        );
+        assert_eq!(
+            z.hit_test(z.notify_hint.left + 5.0, z.notify_hint.top + 5.0, 5, true),
+            Some(HardwareAction::OpenNotifySettings)
         );
     }
 }

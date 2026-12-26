@@ -29,6 +29,9 @@ pub const IDM_IDLE_HAIRLINE: u32 = 1005;
 pub const IDM_IDLE_AUTOHIDE: u32 = 1006;
 pub const IDM_TOGGLE_AUTOSTART: u32 = 1007;
 pub const IDM_TOGGLE_HIDE_FULLSCREEN: u32 = 1008;
+pub const IDM_TOGGLE_GAMING: u32 = 1009;
+pub const IDM_TOGGLE_GAMING_POS: u32 = 1010;
+pub const IDM_OPEN_NOTIFY_SETTINGS: u32 = 1011;
 
 const TRAY_ICON_ID: u32 = 1;
 
@@ -36,6 +39,18 @@ pub struct TrayIcon {
     hwnd: HWND,
     icon: OwnedHicon,
     added: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TrayMenuState {
+    pub is_disabled: bool,
+    pub is_expanded: bool,
+    pub idle_style: IdleStyle,
+    pub hide_in_fullscreen: bool,
+    pub gaming_enabled: bool,
+    pub gaming_top_right: bool,
+    pub gaming_notify_denied: bool,
+    pub autostart_enabled: bool,
 }
 
 impl TrayIcon {
@@ -101,14 +116,7 @@ impl TrayIcon {
         unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
     }
 
-    pub fn show_context_menu(
-        &self,
-        is_disabled: bool,
-        is_expanded: bool,
-        idle_style: IdleStyle,
-        hide_in_fullscreen: bool,
-        autostart_enabled: bool,
-    ) -> u32 {
+    pub fn show_context_menu(&self, st: TrayMenuState) -> u32 {
         // SAFETY: Creating an unattached popup menu has no preconditions.
         let menu_raw = match unsafe { CreatePopupMenu() } {
             Ok(m) => m,
@@ -116,12 +124,15 @@ impl TrayIcon {
         };
         let menu = OwnedHmenu::new(menu_raw);
 
-        let expand_label = wide_null(if is_expanded { "Collapse" } else { "Expand" });
-        let sleep_label = wide_null(if is_disabled { "Wake up" } else { "Sleep" });
+        let expand_label = wide_null(if st.is_expanded { "Collapse" } else { "Expand" });
+        let sleep_label = wide_null(if st.is_disabled { "Wake up" } else { "Sleep" });
         let compact_label = wide_null("Idle: Compact");
         let hairline_label = wide_null("Idle: Hairline");
         let autohide_label = wide_null("Idle: Auto-Hide");
         let hide_fs_label = wide_null("Hide in fullscreen");
+        let gaming_label = wide_null("Gaming Mode (Ctrl+Alt+G)");
+        let gaming_pos_label = wide_null("Gaming HUD: Top-Right");
+        let notify_settings_label = wide_null("Notification Peek: Open Privacy Settings");
         let autostart_label = wide_null("Start with Windows");
         let exit_label = wide_null("Exit Robi");
 
@@ -144,32 +155,52 @@ impl TrayIcon {
             let _ = AppendMenuW(menu.raw(), MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(
                 menu.raw(),
-                chk(idle_style == IdleStyle::Compact),
+                chk(st.idle_style == IdleStyle::Compact),
                 IDM_IDLE_COMPACT as usize,
                 PCWSTR(compact_label.as_ptr()),
             );
             let _ = AppendMenuW(
                 menu.raw(),
-                chk(idle_style == IdleStyle::Hairline),
+                chk(st.idle_style == IdleStyle::Hairline),
                 IDM_IDLE_HAIRLINE as usize,
                 PCWSTR(hairline_label.as_ptr()),
             );
             let _ = AppendMenuW(
                 menu.raw(),
-                chk(idle_style == IdleStyle::AutoHide),
+                chk(st.idle_style == IdleStyle::AutoHide),
                 IDM_IDLE_AUTOHIDE as usize,
                 PCWSTR(autohide_label.as_ptr()),
             );
             let _ = AppendMenuW(menu.raw(), MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(
                 menu.raw(),
-                chk(hide_in_fullscreen),
+                chk(st.hide_in_fullscreen),
                 IDM_TOGGLE_HIDE_FULLSCREEN as usize,
                 PCWSTR(hide_fs_label.as_ptr()),
             );
             let _ = AppendMenuW(
                 menu.raw(),
-                chk(autostart_enabled),
+                chk(st.gaming_enabled),
+                IDM_TOGGLE_GAMING as usize,
+                PCWSTR(gaming_label.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu.raw(),
+                chk(st.gaming_top_right),
+                IDM_TOGGLE_GAMING_POS as usize,
+                PCWSTR(gaming_pos_label.as_ptr()),
+            );
+            if st.gaming_notify_denied {
+                let _ = AppendMenuW(
+                    menu.raw(),
+                    MF_STRING,
+                    IDM_OPEN_NOTIFY_SETTINGS as usize,
+                    PCWSTR(notify_settings_label.as_ptr()),
+                );
+            }
+            let _ = AppendMenuW(
+                menu.raw(),
+                chk(st.autostart_enabled),
                 IDM_TOGGLE_AUTOSTART as usize,
                 PCWSTR(autostart_label.as_ptr()),
             );

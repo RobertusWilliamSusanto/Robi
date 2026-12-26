@@ -9,6 +9,7 @@ pub mod guards;
 pub mod hardware;
 pub mod hotkey;
 pub mod http_winhttp;
+pub mod notifications;
 pub mod radios;
 pub mod tray;
 pub mod window;
