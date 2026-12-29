@@ -54,7 +54,6 @@ pub const IDT_HW_POLL: usize = 8;
 pub const IDT_IDLE_STYLE: usize = 9;
 pub const IDT_HOVER_LEAVE: usize = 10;
 pub const IDT_GAMING_NOTIF_REVERT: usize = 11;
-pub const IDT_GAMING_FEEDBACK: usize = 12;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonitorLayout {
@@ -573,15 +572,15 @@ mod tests {
     #[test]
     fn positions_gaming_hud_center_and_top_right() {
         let l100 = MonitorLayout::default();
-        let center = compute_gaming_hud_rect(l100, 248.0, 26.0, 6.0, false);
+        let center = compute_gaming_hud_rect(l100, 304.0, 26.0, 6.0, false);
         assert_eq!(
             (center.left, center.top, center.right, center.bottom),
-            (836, 6, 1084, 32)
+            (808, 6, 1112, 32)
         );
-        let right = compute_gaming_hud_rect(l100, 248.0, 26.0, 6.0, true);
+        let right = compute_gaming_hud_rect(l100, 304.0, 26.0, 6.0, true);
         assert_eq!(
             (right.left, right.top, right.right, right.bottom),
-            (1660, 6, 1908, 32)
+            (1604, 6, 1908, 32)
         );
 
         let l150 = MonitorLayout {
@@ -599,9 +598,9 @@ mod tests {
             },
             dpi_scale: 1.5,
         };
-        let r150 = compute_gaming_hud_rect(l150, 248.0, 26.0, 6.0, true);
+        let r150 = compute_gaming_hud_rect(l150, 304.0, 26.0, 6.0, true);
         assert_eq!(r150.right, 1920 - 18);
-        assert_eq!(r150.right - r150.left, 372);
+        assert_eq!(r150.right - r150.left, 456);
         assert_eq!(r150.bottom - r150.top, 39);
         assert_eq!(r150.top, 49);
     }

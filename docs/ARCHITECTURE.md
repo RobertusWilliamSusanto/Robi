@@ -32,11 +32,11 @@ Banned dependencies: `tokio`, `reqwest`, `hyper`, `rustls`, `openssl`, `winit`, 
 - Spawned with `std::thread::spawn` strictly on user intent or visible-tab demand.
 - Every worker receives a shared cancellation flag (`Arc<AtomicBool>`) and a monotonically increasing request `generation: u64` so stale responses are dropped cleanly after tab switches or `Disabled` mode entry.
 - **Brightness worker (COM MTA):** Single reusable worker spawned when the Brightness tab opens and torn down on collapse (or after 30 seconds idle). Parks on an `std::sync::mpsc::Receiver` (`0.0%` CPU) so repeated debounced slider commits reuse the initialized `ROOT\WMI` connection without paying COM setup latency on each drag.
-- **Hardware worker:** Active strictly while `Expanded` on the Hardware tab or during `GamingHud`. In Tab 2 it wakes on `IDT_HW_POLL` (1x/second) to run full snapshot collection off the UI thread. In `GamingHud` it runs a lightweight `GamingSample` mode (PDH `GPU Engine` + `GPU Adapter Memory` + `GlobalMemoryStatusEx` only; skips `CreateToolhelp32Snapshot` process enumeration). It releases `PdhCloseQuery` immediately upon exit.
+- **Hardware worker:** Active strictly while `Expanded` on the Hardware tab or during `GamingHud`. In Tab 2 it wakes on `IDT_HW_POLL` (1x/second) to run full snapshot collection off the UI thread. In `GamingHud` it runs a lightweight `GamingSample` mode (`GetSystemTimes` + PDH `GPU Engine` + `GPU Adapter Memory` + `GlobalMemoryStatusEx` only; skips `CreateToolhelp32Snapshot` process enumeration). It releases `PdhCloseQuery` immediately upon exit.
 - **Gaming Notification worker (COM MTA):** Isolated dedicated MTA worker thread for `UserNotificationListener` (`NotificationChanged` first, falling back to `GetNotificationsAsync(Toast)` ID-diff on `0x80070490`) so notification RPCs never block the PDH hardware worker tick. Active strictly during `GamingHud`; torn down immediately on `GamingHud` exit, Gaming Mode OFF, `Disabled`, or `WM_POWERBROADCAST` suspend.
 - **Currency & AI/Translate workers:** One-shot threads spawned on cache-miss tab open, manual Refresh, or `Enter` submit. Each thread exits immediately after posting its result.
 
-Additional Gaming Mode timers: `IDT_GAMING_NOTIF_REVERT` (`11`, one-shot `3500 ms` to revert sender-only peek text) and `IDT_GAMING_FEEDBACK` (`12`, one-shot `2200 ms` for the desktop toggle indicator).
+Additional Gaming Mode timer: `IDT_GAMING_NOTIF_REVERT` (`11`, one-shot `3500 ms` to revert sender-only peek text).
 
 ### Worker-to-UI Communication
 Workers never mutate UI state directly. They push typed `WorkerEvent` enums into a shared `Arc<Mutex<VecDeque<WorkerEvent>>>` and signal the UI thread with `PostMessageW(hwnd, WM_APP_WORKER_EVENT, 0, 0)`. The UI thread drains the queue inside `wndproc`, discards events with outdated `generation` IDs, marks `state.is_dirty = true`, and paints once.
@@ -59,17 +59,19 @@ stateDiagram-v2
     Expanded --> AnimatingCollapse : Esc / Outside click / Hotkey / Alert timeout
     AnimatingCollapse --> Collapsed : Easing settled (KillTimer)
 
-    Collapsed --> FullscreenHidden : SetWinEventHook (fullscreen, gaming off)
-    Expanded --> FullscreenHidden : SetWinEventHook (fullscreen, gaming off)
-    AnimatingExpand --> FullscreenHidden : SetWinEventHook (fullscreen, gaming off)
+    Collapsed --> FullscreenHidden : SetWinEventHook (fullscreen)
+    Expanded --> FullscreenHidden : SetWinEventHook (fullscreen)
+    AnimatingExpand --> FullscreenHidden : SetWinEventHook (fullscreen)
     FullscreenHidden --> Collapsed : Foreground exited fullscreen
 
-    Collapsed --> GamingHud : SetWinEventHook (fullscreen, gaming on)
-    Expanded --> GamingHud : SetWinEventHook (fullscreen, gaming on)
-    AnimatingExpand --> GamingHud : SetWinEventHook (fullscreen, gaming on)
-    GamingHud --> Collapsed : Foreground exited fullscreen / Gaming off (desktop)
-    GamingHud --> FullscreenHidden : Gaming off (fullscreen, hide_in_fullscreen on)
-    GamingHud --> Disabled : Tray toggle / Ctrl+Alt+Shift+R
+    Collapsed --> GamingHud : Ctrl+Alt+G / Tray toggle
+    Expanded --> GamingHud : Ctrl+Alt+G / Tray / Tab 2 Gaming chip
+    FullscreenHidden --> GamingHud : Ctrl+Alt+G / Tray toggle
+    Disabled --> GamingHud : Ctrl+Alt+G / Tray toggle
+    GamingHud --> Collapsed : Ctrl+Alt+G / Tray (desktop)
+    GamingHud --> FullscreenHidden : Ctrl+Alt+G / Tray (fullscreen)
+    GamingHud --> Expanded : Ctrl+Alt+Space / Ctrl+Alt+Q / Tray click
+    GamingHud --> Disabled : Tray Sleep / Ctrl+Alt+Shift+R
 
     Collapsed --> Disabled : Tray toggle / Ctrl+Alt+Shift+R
     Expanded --> Disabled : Tray toggle / Ctrl+Alt+Shift+R / Sleep icon
@@ -87,7 +89,7 @@ stateDiagram-v2
     }
 ```
 
-Transition invariant: entering `Disabled` calls `ShowWindow(SW_HIDE)`, kills `IDT_ANIMATION`, `IDT_HW_POLL`, `IDT_POMODORO_UI`, `IDT_BRIGHTNESS_DEBOUNCE`, `IDT_GAMING_NOTIF_REVERT`, and `IDT_GAMING_FEEDBACK`, closes PDH, detaches the notification worker, clears `WS_EX_TRANSPARENT` with `SWP_FRAMECHANGED`, sets cancellation flags to `true`, and parks on `GetMessageW`.
+Transition invariant: entering `Disabled` calls `ShowWindow(SW_HIDE)`, kills `IDT_ANIMATION`, `IDT_HW_POLL`, `IDT_POMODORO_UI`, `IDT_BRIGHTNESS_DEBOUNCE`, and `IDT_GAMING_NOTIF_REVERT`, closes PDH, detaches the notification worker, clears `WS_EX_TRANSPARENT` with `SWP_FRAMECHANGED`, sets cancellation flags to `true`, and parks on `GetMessageW`. `GamingHud` ignores `FullscreenHidden` transitions while active, and startup always lands in `Collapsed` (`gaming.enabled` is not auto-activated on launch).
 
 ## 4. Direct2D + DirectWrite + DirectComposition Pipeline
 
@@ -123,7 +125,7 @@ Robi requires text editing in Currency (amount box) and Translate/AI (prompt inp
 - Expanding via hotkey or explicit user click clears `WS_EX_NOACTIVATE` and calls `SetForegroundWindow(hwnd)` so local shortcuts (`Esc`, `1` to `5`, `Tab`) work reliably.
 - In `WM_ACTIVATE(WA_INACTIVE)` on the main `HWND`, inspect `HWND(lparam)` and do NOT collapse when focus moves into the owned popup `EDIT` host (or its child `EDIT`). Conversely, the popup host triggers collapse on `WA_INACTIVE` only when focus moves outside the main `HWND`.
 - Collapsing immediately restores `WS_EX_NOACTIVATE` and hides (`SW_HIDE`) the owned popup `EDIT` window.
-- Entering `GamingHud` hides the popup `EDIT`, keeps `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW`, sets `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST`, calls `SetWindowPos` with `SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE` on every `WS_EX_TRANSPARENT` toggle, and snaps the static pill (`248 x 26` DIP, `13 DIP` radius, `top_center` or `top_right`, `y = 6`) with zero animation timers.
+- Entering `GamingHud` hides the popup `EDIT`, keeps `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW`, sets `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST`, calls `SetWindowPos` with `SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE` on every `WS_EX_TRANSPARENT` toggle, and snaps the static pill (`304 x 26` DIP, `13 DIP` radius, `top_center` or `top_right`, `y = 6`) with zero animation timers.
 - Pomodoro completion auto-expand alerts keep `WS_EX_NOACTIVATE` so alerts never yank focus from active games or editors.
 
 ## 6. Storage, Caching, and DPAPI Secret Schema

@@ -564,36 +564,6 @@ impl Renderer {
     ) {
         let ctx = &self.pipeline.d2d_context;
         let cy = (pill.top + pill.bottom) * 0.5;
-
-        // Brief desktop feedback pill when Gaming Mode is toggled outside fullscreen.
-        if let Some(msg) = state.gaming.desktop_feedback {
-            let dot = windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE {
-                point: Vector2 {
-                    x: pill.left + 16.0,
-                    y: cy,
-                },
-                radiusX: 3.5,
-                radiusY: 3.5,
-            };
-            let dot_color = if state.gaming.enabled {
-                rgba(0x22, 0xC5, 0x5E, opacity)
-            } else {
-                rgba(0x6E, 0x6E, 0x78, opacity)
-            };
-            self.brush.SetColor(&dot_color);
-            ctx.FillEllipse(&dot, &self.brush);
-
-            self.brush.SetColor(&rgba(244, 244, 246, opacity));
-            draw_text(
-                ctx,
-                &self.brush,
-                msg,
-                DipRect::new(pill.left + 26.0, pill.top, pill.width() - 34.0, 28.0),
-                &self.formats.caption_center,
-            );
-            return;
-        }
-
         let cluster_w = EYE_W_DIP * 2.0 + EYE_GAP_DIP;
 
         let show_pomo_badge = state.config.general.show_pomodoro_minutes_collapsed

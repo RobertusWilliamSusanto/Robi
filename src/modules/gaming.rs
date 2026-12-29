@@ -5,7 +5,7 @@ use crate::win32::notifications::{
 
 use super::{UiNotifier, WorkerEvent, WorkerEventQueue};
 
-const NOTIF_PEEK_MAX_CHARS: usize = 32;
+const NOTIF_PEEK_MAX_CHARS: usize = 40;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum HudPosition {
@@ -39,6 +39,7 @@ impl HudPosition {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct GamingMetrics {
+    pub cpu_pct: Option<f32>,
     pub gpu_pct: Option<f32>,
     pub vram_used_bytes: Option<u64>,
     pub ram_load_pct: Option<u32>,
@@ -61,14 +62,14 @@ pub struct GamingState {
     pub active_peek: Option<String>,
     pub notify_denied: bool,
     pub notify_gen: u64,
-    pub desktop_feedback: Option<&'static str>,
     notify_worker: Option<NotificationWorkerHandle>,
 }
 
 impl GamingState {
     pub fn from_config(cfg: &GamingConfig) -> Self {
         Self {
-            enabled: cfg.enabled,
+            // Startup safety: always launch in Collapsed mode (0.0% idle CPU).
+            enabled: false,
             hud_position: HudPosition::from_config_str(&cfg.hud_position),
             notify_peek_enabled: cfg.notify_peek_enabled,
             notify_app_allowlist: cfg.notify_app_allowlist.clone(),
@@ -76,7 +77,6 @@ impl GamingState {
             active_peek: None,
             notify_denied: false,
             notify_gen: 0,
-            desktop_feedback: None,
             notify_worker: None,
         }
     }
@@ -110,11 +110,13 @@ impl GamingState {
         match event {
             WorkerEvent::GamingMetrics {
                 generation,
+                cpu_pct,
                 gpu_pct,
                 vram_used_bytes,
                 ram_load_pct,
             } if generation == hw_gen => {
                 self.metrics = GamingMetrics {
+                    cpu_pct,
                     gpu_pct,
                     vram_used_bytes,
                     ram_load_pct: Some(ram_load_pct),
@@ -151,6 +153,11 @@ impl GamingState {
     }
 
     pub fn format_hud_line(&self) -> String {
+        let cpu = self
+            .metrics
+            .cpu_pct
+            .map(|v| format!("{:.0}%", v.round()))
+            .unwrap_or_else(|| "--%".to_string());
         let gpu = self
             .metrics
             .gpu_pct
@@ -166,7 +173,7 @@ impl GamingState {
             .ram_load_pct
             .map(|v| format!("{v}%"))
             .unwrap_or_else(|| "--%".to_string());
-        format!("GPU {gpu} \u{2022} VRAM {vram} \u{2022} RAM {ram}")
+        format!("CPU {cpu} \u{2022} GPU {gpu} \u{2022} VRAM {vram} \u{2022} RAM {ram}")
     }
 }
 
@@ -227,31 +234,38 @@ mod tests {
 
     #[test]
     fn formats_hud_line_for_warmup_zero_and_values() {
-        let mut st = GamingState::from_config(&GamingConfig::default());
+        let cfg = GamingConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut st = GamingState::from_config(&cfg);
+        assert!(!st.enabled); // Startup safety: never auto-enters GamingHud.
         assert_eq!(
             st.format_hud_line(),
-            "GPU --% \u{2022} VRAM -- \u{2022} RAM --%"
+            "CPU --% \u{2022} GPU --% \u{2022} VRAM -- \u{2022} RAM --%"
         );
 
         st.metrics = GamingMetrics {
+            cpu_pct: Some(0.0),
             gpu_pct: Some(0.0),
             vram_used_bytes: Some(0),
             ram_load_pct: Some(42),
         };
         assert_eq!(
             st.format_hud_line(),
-            "GPU 0% \u{2022} VRAM 0.0G \u{2022} RAM 42%"
+            "CPU 0% \u{2022} GPU 0% \u{2022} VRAM 0.0G \u{2022} RAM 42%"
         );
 
         let gib_2_5 = (2.5 * 1024.0 * 1024.0 * 1024.0) as u64;
         st.metrics = GamingMetrics {
+            cpu_pct: Some(38.4),
             gpu_pct: Some(73.6),
             vram_used_bytes: Some(gib_2_5),
             ram_load_pct: Some(61),
         };
         assert_eq!(
             st.format_hud_line(),
-            "GPU 74% \u{2022} VRAM 2.5G \u{2022} RAM 61%"
+            "CPU 38% \u{2022} GPU 74% \u{2022} VRAM 2.5G \u{2022} RAM 61%"
         );
     }
 
@@ -272,7 +286,8 @@ mod tests {
             Some("\u{25CF} Alice (+2)")
         );
 
-        let long = format_notif_peek("WhatsApp Desktop", "Alexander Hamilton Jr.", 2).unwrap();
+        let long =
+            format_notif_peek("WhatsApp Desktop", "Alexander Bartholomew Hamilton Jr.", 2).unwrap();
         assert!(long.ends_with(" (+2)"));
         assert!(long.contains('\u{2026}'));
         assert!(long.chars().count() <= NOTIF_PEEK_MAX_CHARS);

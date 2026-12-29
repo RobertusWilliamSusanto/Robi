@@ -42,6 +42,7 @@ pub enum WorkerEvent {
     },
     GamingMetrics {
         generation: u64,
+        cpu_pct: Option<f32>,
         gpu_pct: Option<f32>,
         vram_used_bytes: Option<u64>,
         ram_load_pct: u32,

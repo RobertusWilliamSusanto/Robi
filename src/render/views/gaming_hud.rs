@@ -4,12 +4,12 @@ use windows::Win32::Graphics::DirectWrite::{IDWriteFactory, IDWriteTextFormat, I
 use super::{draw_tabular_text, draw_text, rgba, DipRect};
 use crate::modules::gaming::GamingState;
 
-pub const GAMING_HUD_W_DIP: f32 = 248.0;
+pub const GAMING_HUD_W_DIP: f32 = 304.0;
 pub const GAMING_HUD_H_DIP: f32 = 26.0;
 pub const GAMING_HUD_R_DIP: f32 = 13.0;
 pub const GAMING_HUD_TOP_DIP: f32 = 6.0;
 
-/// Renders the static click-through `GamingHud` pill (`GPU xx% • VRAM x.xG • RAM xx%`),
+/// Renders the static click-through `GamingHud` pill (`CPU xx% • GPU xx% • VRAM x.xG • RAM xx%`),
 /// temporarily morphing to the sender-only peek line when `gaming.active_peek` is set.
 ///
 /// # Safety

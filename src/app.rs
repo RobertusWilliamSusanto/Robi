@@ -45,7 +45,9 @@ use crate::storage::config;
 use crate::win32::audio::play_notification_chime;
 use crate::win32::autostart;
 use crate::win32::edit_ctrl::{EditMode, EditPopup};
-use crate::win32::fullscreen::{is_fullscreen_active, FullscreenHook};
+use crate::win32::fullscreen::{
+    clear_fullscreen_check_pending, is_fullscreen_active, FullscreenHook,
+};
 use crate::win32::hotkey::{HotkeyAction, HotkeyManager};
 use crate::win32::tray::{
     TrayIcon, TrayMenuState, IDM_EXIT, IDM_IDLE_AUTOHIDE, IDM_IDLE_COMPACT, IDM_IDLE_HAIRLINE,
@@ -57,8 +59,8 @@ use crate::win32::window::{
     compute_pill_rect_shifted, copy_text_to_clipboard, monitor_bounds_for_window,
     open_external_url, open_settings_uri, release_mouse, set_click_through, set_no_activate,
     IDT_ALERT_AUTOCOLLAPSE, IDT_ANIMATION, IDT_BRIGHTNESS_DEBOUNCE, IDT_EYE_BLINK_DELAY,
-    IDT_EYE_SLEEP, IDT_GAMING_FEEDBACK, IDT_GAMING_NOTIF_REVERT, IDT_HOVER_LEAVE, IDT_HW_POLL,
-    IDT_IDLE_STYLE, IDT_POMODORO_UI, IDT_POMODORO_WAKE, WM_APP_EDIT_CHANGED, WM_APP_EDIT_ESCAPE,
+    IDT_EYE_SLEEP, IDT_GAMING_NOTIF_REVERT, IDT_HOVER_LEAVE, IDT_HW_POLL, IDT_IDLE_STYLE,
+    IDT_POMODORO_UI, IDT_POMODORO_WAKE, WM_APP_EDIT_CHANGED, WM_APP_EDIT_ESCAPE,
     WM_APP_EDIT_FOCUS_LOST, WM_APP_EDIT_SUBMIT, WM_APP_FULLSCREEN_CHECK, WM_APP_TRAY,
     WM_APP_WORKER_EVENT,
 };
@@ -66,8 +68,6 @@ use crate::win32::RobiError;
 
 const BRIGHTNESS_DEBOUNCE_MS: u32 = 65;
 const ALERT_AUTOCOLLAPSE_MS: u32 = 8_000;
-const GAMING_FEEDBACK_W_DIP: f32 = 116.0;
-const GAMING_FEEDBACK_MS: u32 = 2_200;
 const GAMING_NOTIF_REVERT_MS: u32 = 3_500;
 const USER_TIMER_MAX_MS: u64 = 0x7FFF_FFFF;
 
@@ -407,7 +407,9 @@ impl App {
                     if self.state.mode == AppMode::Disabled {
                         self.wake_from_disabled();
                     } else if self.state.mode == AppMode::GamingHud {
-                        // Do not steal focus or drop click-through while in GamingHud.
+                        self.teardown_gaming_hud();
+                        self.tray.update_tooltip(&build_tooltip(&self.state));
+                        self.expand(None, true, false);
                     } else if self.state.is_expanded_or_expanding() {
                         self.collapse();
                     } else {
@@ -423,6 +425,9 @@ impl App {
                 LRESULT(0)
             }
             WM_APP_FULLSCREEN_CHECK | WM_DISPLAYCHANGE => {
+                if msg == WM_APP_FULLSCREEN_CHECK {
+                    clear_fullscreen_check_pending();
+                }
                 if msg == WM_DISPLAYCHANGE {
                     self.state.layout = monitor_bounds_for_window(self.hwnd);
                     let _ = self.renderer.resize_for_dpi(self.state.layout.dpi_scale);
@@ -541,22 +546,6 @@ impl App {
                     self.stop_hardware_poll();
                 }
             }
-            IDT_GAMING_FEEDBACK => {
-                self.kill_timer(IDT_GAMING_FEEDBACK);
-                self.state.gaming.desktop_feedback = None;
-                if self.state.mode == AppMode::Collapsed {
-                    let idle = self.idle_collapsed_frame(now);
-                    self.set_pill_window(
-                        idle.width_dip,
-                        COLLAPSED_H_DIP,
-                        COLLAPSED_TOP_DIP,
-                        self.state.pixel_shift_px,
-                        false,
-                    );
-                    self.paint_frame(idle, now);
-                    self.arm_collapsed_idle_timers(now);
-                }
-            }
             IDT_GAMING_NOTIF_REVERT => {
                 self.kill_timer(IDT_GAMING_NOTIF_REVERT);
                 if self.state.gaming.clear_peek() && self.state.mode == AppMode::GamingHud {
@@ -598,10 +587,6 @@ impl App {
 
         let now = Instant::now();
         if self.state.mode == AppMode::Collapsed {
-            // Skip hover-peek morph while showing brief desktop Gaming Mode feedback pill.
-            if self.state.gaming.desktop_feedback.is_some() {
-                return;
-            }
             // Direct geometric pill-rect check avoids flicker inside 196 DIP morph margins.
             let inside_live_pill = if self.state.collapsed_visual != CollapsedVisualState::Compact {
                 true
@@ -1157,7 +1142,12 @@ impl App {
         match action {
             HotkeyAction::ToggleExpand => match self.state.mode {
                 AppMode::Disabled => self.wake_from_disabled(),
-                AppMode::FullscreenHidden | AppMode::GamingHud => {}
+                AppMode::FullscreenHidden => {}
+                AppMode::GamingHud => {
+                    self.teardown_gaming_hud();
+                    self.tray.update_tooltip(&build_tooltip(&self.state));
+                    self.expand(None, true, false);
+                }
                 AppMode::Collapsed | AppMode::AnimatingCollapse => self.expand(None, true, false),
                 AppMode::Expanded | AppMode::AnimatingExpand => self.collapse(),
             },
@@ -1171,11 +1161,11 @@ impl App {
             HotkeyAction::QuickAsk => {
                 if self.state.mode == AppMode::Disabled {
                     self.wake_from_disabled();
+                } else if self.state.mode == AppMode::GamingHud {
+                    self.teardown_gaming_hud();
+                    self.tray.update_tooltip(&build_tooltip(&self.state));
                 }
-                if !matches!(
-                    self.state.mode,
-                    AppMode::FullscreenHidden | AppMode::GamingHud
-                ) {
+                if self.state.mode != AppMode::FullscreenHidden {
                     self.expand(Some(Tab::Ask), true, true);
                 }
             }
@@ -1189,7 +1179,9 @@ impl App {
                 if self.state.mode == AppMode::Disabled {
                     self.wake_from_disabled();
                 } else if self.state.mode == AppMode::GamingHud {
-                    // Preserve click-through HUD while active.
+                    self.teardown_gaming_hud();
+                    self.tray.update_tooltip(&build_tooltip(&self.state));
+                    self.expand(None, true, false);
                 } else if self.state.is_expanded_or_expanding() {
                     self.collapse();
                 } else {
@@ -1236,7 +1228,7 @@ impl App {
             is_expanded: self.state.is_expanded_or_expanding(),
             idle_style: self.state.idle_style,
             hide_in_fullscreen: self.state.config.general.hide_in_fullscreen,
-            gaming_enabled: self.state.gaming.enabled,
+            gaming_enabled: self.state.mode == AppMode::GamingHud,
             gaming_top_right: self.state.gaming.hud_position == HudPosition::TopRight,
             gaming_notify_denied: self.state.gaming.notify_denied,
             autostart_enabled: self.state.autostart_enabled,
@@ -1247,20 +1239,12 @@ impl App {
     }
 
     fn toggle_gaming_mode(&mut self) {
-        let next = !self.state.gaming.enabled;
-        self.state.gaming.enabled = next;
-        self.state.config.gaming.enabled = next;
-        let _ = config::save(&self.state.storage_dir, &self.state.config);
-        self.tray.update_tooltip(&build_tooltip(&self.state));
-
-        if self.state.mode == AppMode::Disabled {
-            return;
-        }
-        self.sync_fullscreen();
-        match self.state.mode {
-            AppMode::Collapsed => self.show_gaming_desktop_feedback(next),
-            AppMode::Expanded => self.paint_now(),
-            _ => {}
+        if self.state.mode == AppMode::GamingHud {
+            self.exit_gaming_hud();
+        } else {
+            // Direct manual Mini HUD: works on desktop, Windowed, and Borderless Fullscreen.
+            // Intentionally not persisted so startup always lands in Collapsed at 0.0% idle CPU.
+            self.enter_gaming_hud();
         }
     }
 
@@ -1273,46 +1257,6 @@ impl App {
             self.reposition_for_current_mode();
             self.paint_now();
         }
-    }
-
-    fn show_gaming_desktop_feedback(&mut self, enabled: bool) {
-        let now = Instant::now();
-        self.kill_timer(IDT_IDLE_STYLE);
-        self.kill_timer(IDT_HOVER_LEAVE);
-        self.kill_timer(IDT_GAMING_FEEDBACK);
-        let eye_ops = self.eyes.cancel_all();
-        self.apply_eye_ops(eye_ops);
-        self.anim = None;
-        self.peek_state = CollapsedPeekState::Idle;
-        self.collapsed_hovered = false;
-        self.stop_anim_timer_if_idle();
-
-        self.state.collapsed_visual = CollapsedVisualState::Compact;
-        self.state.gaming.desktop_feedback = Some(if enabled { "Gaming ON" } else { "Gaming OFF" });
-        let frame = AnimFrame {
-            width_dip: GAMING_FEEDBACK_W_DIP,
-            height_dip: COLLAPSED_H_DIP,
-            radius_dip: crate::render::animation::COLLAPSED_R_DIP,
-            content_opacity: 0.0,
-            peek_label_opacity: 0.0,
-        };
-        self.set_pill_window(
-            GAMING_FEEDBACK_W_DIP,
-            COLLAPSED_H_DIP,
-            COLLAPSED_TOP_DIP,
-            self.state.pixel_shift_px,
-            false,
-        );
-        self.paint_frame(frame, now);
-        // SAFETY: One-shot feedback indicator timer; killed on fire or mode change.
-        unsafe {
-            SetTimer(
-                Some(self.hwnd),
-                IDT_GAMING_FEEDBACK,
-                GAMING_FEEDBACK_MS,
-                None,
-            )
-        };
     }
 
     fn toggle_hide_in_fullscreen(&mut self) {
@@ -1361,9 +1305,6 @@ impl App {
     }
 
     fn idle_collapsed_w(&self, now: Instant) -> f32 {
-        if self.state.gaming.desktop_feedback.is_some() {
-            return GAMING_FEEDBACK_W_DIP;
-        }
         if self.state.config.general.show_pomodoro_minutes_collapsed
             && self.state.pomodoro.is_running()
         {
@@ -1375,15 +1316,6 @@ impl App {
     }
 
     fn idle_collapsed_frame(&self, now: Instant) -> AnimFrame {
-        if self.state.gaming.desktop_feedback.is_some() {
-            return AnimFrame {
-                width_dip: GAMING_FEEDBACK_W_DIP,
-                height_dip: COLLAPSED_H_DIP,
-                radius_dip: crate::render::animation::COLLAPSED_R_DIP,
-                content_opacity: 0.0,
-                peek_label_opacity: 0.0,
-            };
-        }
         let show_pomo = self.state.config.general.show_pomodoro_minutes_collapsed
             && self.state.pomodoro.is_running();
         let _ = now;
@@ -1694,7 +1626,6 @@ impl App {
         self.anim = None;
         self.peek_state = CollapsedPeekState::Idle;
         self.collapsed_hovered = false;
-        self.state.gaming.desktop_feedback = None;
         let _ = self.eyes.cancel_all();
         if self.state.mode == AppMode::GamingHud {
             self.teardown_gaming_hud();
@@ -1764,7 +1695,6 @@ impl App {
             IDT_BRIGHTNESS_DEBOUNCE,
             IDT_HOVER_LEAVE,
             IDT_IDLE_STYLE,
-            IDT_GAMING_FEEDBACK,
             IDT_GAMING_NOTIF_REVERT,
         ] {
             self.kill_timer(id);
@@ -1776,8 +1706,9 @@ impl App {
         self.collapsed_hovered = false;
         self.state.brightness.close_tab();
         self.state.quick.close_tab();
-        self.state.gaming.desktop_feedback = None;
+        self.state.gaming.enabled = true;
         self.state.gaming.reset_metrics();
+        self.state.layout = monitor_bounds_for_window(self.hwnd);
 
         self.start_gaming_hardware_poll();
         self.state
@@ -1808,6 +1739,7 @@ impl App {
     }
 
     fn teardown_gaming_hud(&mut self) {
+        self.state.gaming.enabled = false;
         self.kill_timer(IDT_GAMING_NOTIF_REVERT);
         self.stop_hardware_poll();
         self.state.gaming.stop_notifications();
@@ -1815,72 +1747,74 @@ impl App {
         self.state.gaming.reset_metrics();
     }
 
+    fn exit_gaming_hud(&mut self) {
+        self.teardown_gaming_hud();
+        let now = Instant::now();
+        if self.state.config.general.hide_in_fullscreen && is_fullscreen_active(self.hwnd) {
+            self.state.mode = AppMode::FullscreenHidden;
+            set_no_activate(self.hwnd, true);
+            // SAFETY: Returns straight to FullscreenHidden when toggling HUD off over fullscreen.
+            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            self.sync_pomodoro_timers(now);
+            self.tray.update_tooltip(&build_tooltip(&self.state));
+            return;
+        }
+        self.state.mode = AppMode::Collapsed;
+        self.state.collapsed_visual = CollapsedVisualState::Compact;
+        self.peek_state = CollapsedPeekState::Idle;
+        self.state.pixel_shift_px = self
+            .state
+            .pixel_shift
+            .next_offset_px(self.state.config.general.oled_pixel_shift);
+        let idle = self.idle_collapsed_frame(now);
+        set_no_activate(self.hwnd, true);
+        self.set_pill_window(
+            idle.width_dip,
+            COLLAPSED_H_DIP,
+            COLLAPSED_TOP_DIP,
+            self.state.pixel_shift_px,
+            false,
+        );
+        self.paint_frame(idle, now);
+        // SAFETY: Restores collapsed pill after exiting GamingHud without stealing focus.
+        let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+        self.reassert_topmost_if_visible();
+        self.sync_pomodoro_timers(now);
+        self.arm_collapsed_idle_timers(now);
+        self.tray.update_tooltip(&build_tooltip(&self.state));
+    }
+
     fn sync_fullscreen(&mut self) {
         if self.state.mode == AppMode::Disabled {
             return;
         }
-        let fs_raw = is_fullscreen_active(self.hwnd);
-        if self.state.gaming.enabled && fs_raw {
-            if self.state.mode != AppMode::GamingHud {
-                self.enter_gaming_hud();
-            } else {
-                self.reassert_topmost_if_visible();
-            }
-        } else if !self.state.gaming.enabled
-            && self.state.config.general.hide_in_fullscreen
-            && fs_raw
-        {
-            if self.state.mode == AppMode::GamingHud {
-                self.teardown_gaming_hud();
-            }
-            if self.state.mode != AppMode::FullscreenHidden {
-                self.edit_popup.hide();
-                self.kill_timer(IDT_POMODORO_UI);
-                self.kill_timer(IDT_BRIGHTNESS_DEBOUNCE);
-                self.kill_timer(IDT_ALERT_AUTOCOLLAPSE);
-                self.kill_timer(IDT_HOVER_LEAVE);
-                self.kill_timer(IDT_GAMING_FEEDBACK);
-                self.state.gaming.desktop_feedback = None;
-                let eye_ops = self.eyes.cancel_all();
-                self.apply_eye_ops(eye_ops);
-                self.anim = None;
-                self.peek_state = CollapsedPeekState::Idle;
-                self.stop_anim_timer_if_idle();
-                self.stop_hardware_poll();
-                self.state.brightness.close_tab();
-                self.state.quick.close_tab();
-                self.state.mode = AppMode::FullscreenHidden;
-                set_no_activate(self.hwnd, true);
-                // SAFETY: Auto-hides pill during fullscreen apps/videos/games.
-                let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
-                self.sync_pomodoro_timers(Instant::now());
-                self.tray.update_tooltip(&build_tooltip(&self.state));
-            }
-        } else if self.state.mode == AppMode::GamingHud {
-            self.teardown_gaming_hud();
-            let now = Instant::now();
-            self.state.mode = AppMode::Collapsed;
-            self.state.collapsed_visual = CollapsedVisualState::Compact;
-            self.peek_state = CollapsedPeekState::Idle;
-            self.state.pixel_shift_px = self
-                .state
-                .pixel_shift
-                .next_offset_px(self.state.config.general.oled_pixel_shift);
-            let idle = self.idle_collapsed_frame(now);
-            self.set_pill_window(
-                idle.width_dip,
-                COLLAPSED_H_DIP,
-                COLLAPSED_TOP_DIP,
-                self.state.pixel_shift_px,
-                false,
-            );
-            self.paint_frame(idle, now);
-            // SAFETY: Restores collapsed pill after exiting GamingHud without stealing focus.
-            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+        if self.state.mode == AppMode::GamingHud {
+            // Manual Mini HUD stays pinned over borderless fullscreen apps.
             self.reassert_topmost_if_visible();
-            self.arm_collapsed_idle_timers(now);
+            return;
+        }
+        let fs = self.state.config.general.hide_in_fullscreen && is_fullscreen_active(self.hwnd);
+        if fs && self.state.mode != AppMode::FullscreenHidden {
+            self.edit_popup.hide();
+            self.kill_timer(IDT_POMODORO_UI);
+            self.kill_timer(IDT_BRIGHTNESS_DEBOUNCE);
+            self.kill_timer(IDT_ALERT_AUTOCOLLAPSE);
+            self.kill_timer(IDT_HOVER_LEAVE);
+            let eye_ops = self.eyes.cancel_all();
+            self.apply_eye_ops(eye_ops);
+            self.anim = None;
+            self.peek_state = CollapsedPeekState::Idle;
+            self.stop_anim_timer_if_idle();
+            self.stop_hardware_poll();
+            self.state.brightness.close_tab();
+            self.state.quick.close_tab();
+            self.state.mode = AppMode::FullscreenHidden;
+            set_no_activate(self.hwnd, true);
+            // SAFETY: Auto-hides pill during fullscreen apps/videos/games.
+            let _ = unsafe { ShowWindow(self.hwnd, SW_HIDE) };
+            self.sync_pomodoro_timers(Instant::now());
             self.tray.update_tooltip(&build_tooltip(&self.state));
-        } else if self.state.mode == AppMode::FullscreenHidden {
+        } else if !fs && self.state.mode == AppMode::FullscreenHidden {
             let now = Instant::now();
             self.state.mode = AppMode::Collapsed;
             self.state.collapsed_visual = CollapsedVisualState::Compact;
@@ -1903,7 +1837,7 @@ impl App {
             self.reassert_topmost_if_visible();
             self.arm_collapsed_idle_timers(now);
             self.tray.update_tooltip(&build_tooltip(&self.state));
-        } else {
+        } else if !fs {
             self.reassert_topmost_if_visible();
         }
     }
@@ -2062,7 +1996,6 @@ impl App {
             IDT_IDLE_STYLE,
             IDT_HOVER_LEAVE,
             IDT_GAMING_NOTIF_REVERT,
-            IDT_GAMING_FEEDBACK,
         ] {
             self.kill_timer(id);
         }
@@ -2213,8 +2146,6 @@ fn build_tooltip(state: &AppState) -> String {
         "Robi (Sleeping)"
     } else if state.mode == AppMode::GamingHud {
         "Robi (Gaming HUD)"
-    } else if state.gaming.enabled {
-        "Robi (Gaming Armed)"
     } else {
         "Robi"
     };

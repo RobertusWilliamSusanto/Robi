@@ -39,7 +39,7 @@ All subjective defaults are marked below so the docs remain unambiguous and impl
 - `[ASSUMPTION]` Default currency pair: `USD -> IDR`, with quick multi-quotes `IDR`, `EUR`, and `JPY`.
 - `[ASSUMPTION]` Default Pomodoro badge while collapsed: icon dot + completion-only wake timer (`0` repaints while collapsed). Optional user setting enables a 1x/minute remaining-minutes label on the pill.
 - `[ASSUMPTION]` Default global hotkeys (user-remappable in `config.json`): `Ctrl+Alt+Space`, `Ctrl+Alt+Shift+R`, `Ctrl+Alt+Q`, and `Ctrl+Alt+G`.
-- `[ASSUMPTION]` Default Gaming Mode config: `enabled: false`, `hud_position: "top_center"`, `notify_peek_enabled: true`, `notify_app_allowlist: []`.
+- `[ASSUMPTION]` Default Gaming Mode config: `enabled: false` (ignored on launch so Robi always starts `Collapsed` at `0.0%` idle CPU), `hud_position: "top_center"`, `notify_peek_enabled: true`, `notify_app_allowlist: []`.
 - `[ASSUMPTION]` Default AI model: `gemini-3.5-flash-lite` on Google Gemini API Free Tier.
 
 ## 4. UX States and Transitions
@@ -50,7 +50,7 @@ Robi occupies exactly one of five runtime states (detailed diagram in [ARCHITECT
 | --- | --- | --- | --- | --- |
 | `Disabled` | Hidden (`SW_HIDE`) | Zero active timers; pending workers cancelled; process parked on `GetMessageW` | Tray toggle or `Ctrl+Alt+Shift+R` | Tray toggle or `Ctrl+Alt+Shift+R` restores prior visibility |
 | `Fullscreen-Hidden` | Hidden (`SW_HIDE`) | UI animation and Hardware sampling stopped; Pomodoro completion timer remains armed | `SetWinEventHook` detects fullscreen app, game, or video (Gaming Mode OFF) | Foreground exits fullscreen or display config changes |
-| `GamingHud` | Static click-through pill (`248 x 26` DIP, `top_center` or `top_right`) | Lightweight 1s PDH (`GPU`, `VRAM`, `RAM`) + isolated notification worker; `WS_EX_TRANSPARENT` + `WS_EX_NOACTIVATE` | Fullscreen/borderless app focused while Gaming Mode is armed | Foreground exits fullscreen, Gaming Mode toggled OFF, or `Disabled` |
+| `GamingHud` | Static click-through pill (`304 x 26` DIP, `top_center` or `top_right`) | Lightweight 1s poll (`CPU`, `GPU`, `VRAM`, `RAM`; no process enum) + isolated notification worker; `WS_EX_TRANSPARENT` + `WS_EX_NOACTIVATE` | Manual toggle (`Ctrl+Alt+G`, Tray menu, or Tab 2 `Gaming` chip) | `Ctrl+Alt+G`, Tray menu, `Ctrl+Alt+Space`, `Ctrl+Alt+Q`, or `Disabled` |
 | `Collapsed` | Icon-only pill (`56 x 28` DIP), hover-peek (`180 x 28` DIP), or OLED idle state | Zero UI pollers; only one-shot eye/idle timers or single Pomodoro completion timer | Startup, `Esc`, click outside, close button, or auto-collapse after alert | Pill click, `Ctrl+Alt+Space`, `Ctrl+Alt+Q`, or Pomodoro completion alert |
 | `Expanded` | Card (`420 x 296` DIP) with 5 module tabs | Only the active tab's timer or on-demand worker runs | Pill click or hotkey | `Esc`, click outside (when not pinned), collapse button, or `Ctrl+Alt+Space` |
 
@@ -72,11 +72,11 @@ In `Disabled` state, Robi keeps its tray icon and global hotkey registered so wa
 - **Critical battery rule:** Sampling (`GetSystemTimes`, `GlobalMemoryStatusEx`, PDH queries, `CreateToolhelp32Snapshot`) starts strictly when the Hardware tab becomes visible in `Expanded` state. Switching to another tab, collapsing, hiding for fullscreen, or entering `Disabled` immediately kills `IDT_HW_POLL` and closes the PDH query handle (`PdhCloseQuery`).
 - **Critical hybrid-GPU rule:** GPU monitoring uses passive Windows PDH counters only (`\GPU Engine(*)\Utilization Percentage`) with mandatory 2-sample warm-up, dynamic `PDH_MORE_DATA` buffer resizing, and safe per-LUID/per-engine aggregation (never blindly summing past `100%`). Robi never initializes NVML or opens a D3D/DXGI handle against a sleeping dGPU.
 
-#### 5.2.1 Gaming Mode (Static HUD & Sender-Only Peek)
-- **Toggles (no 6th tab):** Armed or disarmed via Tray menu, `Ctrl+Alt+G`, or the compact `Gaming` chip inside Tab 2 (`Hardware`). On the desktop, toggling shows a brief non-intrusive indicator (`Gaming ON` / `Gaming OFF`) and updates the tray tooltip.
-- **Static click-through HUD (`GamingHud`):** Activates only while Gaming Mode is armed and a fullscreen/borderless app is focused. Uses `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST` (flushed with `SWP_FRAMECHANGED`) to render `GPU xx% • VRAM x.xG • RAM xx%` at 1x/second (`top_center` or `top_right` configurable), reading dedicated VRAM passively via PDH `\GPU Adapter Memory(*)\Dedicated Usage` with no process enumeration and no dGPU wake.
+#### 5.2.1 Gaming Mode (Manual Mini HUD & Sender-Only Peek)
+- **Direct manual toggle (no 6th tab):** `Ctrl+Alt+G`, Tray menu, or the compact `Gaming` chip inside Tab 2 (`Hardware`) enters `GamingHud` immediately on desktop, Windowed games, and Borderless Fullscreen games. Startup always launches in `Collapsed` (`0.0%` idle CPU).
+- **Static click-through HUD (`GamingHud`):** Uses `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST` (flushed with `SWP_FRAMECHANGED`) to render `CPU xx% • GPU xx% • VRAM x.xG • RAM xx%` at 1x/second (`304 x 26` DIP, `top_center` or `top_right` configurable), using `GetSystemTimes`, `GlobalMemoryStatusEx`, and passive PDH (`\GPU Engine(*)\Utilization Percentage` and `\GPU Adapter Memory(*)\Dedicated Usage`) with no process enumeration and no dGPU wake. Ignores `FullscreenHidden` while active.
 - **Sender-only notification peek:** Runs WinRT `UserNotificationListener` on an isolated MTA worker thread. Morphs the pill for `3.5 s` to `● <App> • <Sender>` with zero message body, zero sound, burst coalescing (`(+N)`), and optional case-insensitive `notify_app_allowlist` filtering. If Windows denies notification access, Robi disables only the peek with a subtle Privacy Settings link in Tab 2/Tray (`ms-settings:privacy-notifications`) while keeping the HUD working.
-- **Fullscreen compatibility & zero-idle teardown:** Overlays Borderless Fullscreen and DX12/Flip-Model games cleanly; legacy Direct3D Exclusive Fullscreen bypasses DWM and cannot be overlaid without DLL injection. Toggling Gaming Mode OFF or exiting fullscreen immediately kills timers, closes PDH, detaches the notification worker, clears `WS_EX_TRANSPARENT`, and returns to `0.0%` idle CPU.
+- **Compatibility & zero-idle teardown:** Works on Desktop, Windowed, and Borderless Fullscreen games (anti-cheat safe, zero DLL injection); legacy DirectX 9 Exclusive Fullscreen bypasses DWM and requires Windowed/Borderless mode. Toggling off via `Ctrl+Alt+G`, Tray menu, or expanding via `Ctrl+Alt+Space` / `Ctrl+Alt+Q` immediately kills timers, closes PDH, detaches the notification worker, clears `WS_EX_TRANSPARENT`, and returns to `Collapsed` (or `FullscreenHidden` when fullscreen is active) at `0.0%` idle CPU.
 
 ### 5.3 Quick Control Center (Tab 3)
 - **3x2 tile grid:** Wi-Fi (split toggle via WinRT `Radio` + `ms-settings:network-wifi`, best-effort SSID with silent fallback when Location Services are off), Bluetooth (split toggle + `ms-settings:bluetooth`, best-effort connected device name), Airplane (`ms-settings:network-airplanemode`), Energy Saver (live status from `SystemStatusFlag` + `ms-settings:batterysaver`), Accessibility (`ms-settings:easeofaccess`), and Studio Effects (`ms-settings:camera`).
@@ -120,7 +120,7 @@ In `Disabled` state, Robi keeps its tray icon and global hotkey registered so wa
 | `Ctrl+Alt+Space` `[ASSUMPTION]` | Toggle `Collapsed` / `Expanded` | Opens last active tab |
 | `Ctrl+Alt+Shift+R` `[ASSUMPTION]` | Toggle `Disabled` (Sleep) / Active | Kills timers and hides pill without restart |
 | `Ctrl+Alt+Q` `[ASSUMPTION]` | Expand to Translate & AI tab and focus input | Clears `WS_EX_NOACTIVATE`, calls `SetForegroundWindow`, focuses popup `EDIT` |
-| `Ctrl+Alt+G` `[ASSUMPTION]` | Toggle Gaming Mode (armed / off) | Enters `GamingHud` when fullscreen/borderless is active; shows brief desktop indicator otherwise |
+| `Ctrl+Alt+G` `[ASSUMPTION]` | Toggle Gaming Mode Mini HUD | Enters `GamingHud` immediately (ignores `FullscreenHidden`); toggling off returns to `Collapsed` or `FullscreenHidden` |
 
 If a hotkey conflicts with another application at startup, Robi logs a non-fatal notice, leaves the remaining hotkeys active, and highlights the conflicted binding in the tray tooltip/settings.
 

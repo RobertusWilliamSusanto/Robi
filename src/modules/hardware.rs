@@ -437,15 +437,11 @@ fn worker_loop(
     let own_pid = current_pid();
     // PDH query lives strictly on this worker thread and closes via PdhQueryGuard on exit.
     let mut pdh = PdhHardwareQuery::open();
-    let mut prev_sys = if gaming_only {
-        None
-    } else {
-        read_system_times()
-    };
+    let mut prev_sys = read_system_times();
     let mut prev_procs: HashMap<(u32, u64), u64> = HashMap::new();
 
     if gaming_only {
-        // Dedicated Usage is instantaneous; GPU % stays None until tick #2 completes PDH warm-up.
+        // Dedicated Usage is instantaneous; CPU/GPU % stay None until tick #2 completes warm-up.
         let vram_used_bytes = pdh
             .as_mut()
             .and_then(|q| q.collect_gaming().1)
@@ -454,6 +450,7 @@ fn worker_loop(
         let ram = read_ram_info().unwrap_or_default();
         queue.push(WorkerEvent::GamingMetrics {
             generation: initial_gen,
+            cpu_pct: None,
             gpu_pct: None,
             vram_used_bytes,
             ram_load_pct: ram.load_pct,
@@ -554,6 +551,12 @@ fn worker_loop(
                 notifier.notify_worker_event();
             }
             HardwareCmd::GamingSample { generation } => {
+                let curr_sys = read_system_times();
+                let cpu_pct = prev_sys
+                    .zip(curr_sys)
+                    .and_then(|(p, c)| compute_system_cpu_pct(p, c));
+                prev_sys = curr_sys;
+
                 let (gpu_samples, vram_samples) = pdh
                     .as_mut()
                     .map(PdhHardwareQuery::collect_gaming)
@@ -564,6 +567,7 @@ fn worker_loop(
 
                 queue.push(WorkerEvent::GamingMetrics {
                     generation,
+                    cpu_pct,
                     gpu_pct,
                     vram_used_bytes,
                     ram_load_pct: ram.load_pct,

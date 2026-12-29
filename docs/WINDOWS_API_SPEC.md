@@ -50,24 +50,24 @@ Returning `HTTRANSPARENT` from `WM_NCHITTEST` passes mouse clicks only to siblin
 3. **Window styles:** Main `HWND` uses `WS_POPUP` with extended styles `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`. Keep `WS_EX_NOACTIVATE` while collapsed (and during Pomodoro auto-expand alerts). Clear `WS_EX_NOACTIVATE` and call `SetForegroundWindow` when expanding via hotkey or explicit click so `Esc`, `1` to `5`, and `Tab` work reliably; restore `WS_EX_NOACTIVATE` on collapse.
 4. **Owned popup `EDIT` (Phase 4):** Never attach a GDI child `EDIT` onto `WS_EX_NOREDIRECTIONBITMAP`. Host `EDIT` inside a separate `WS_POPUP` window owned by the main `HWND`, shown only while Tab 4 or Tab 5 is active and hidden (`SW_HIDE`) immediately on tab switch or collapse.
 5. **Passive and hidden modes:** Use `ShowWindow(SW_HIDE)` in `Disabled` and `Fullscreen-Hidden` states. Return `HTCLIENT` from `WM_NCHITTEST` inside interactive pill/card areas.
-6. **Gaming Mode click-through (`GamingHud`):** Toggle `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST` (preserving `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW`) and immediately call `SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)` whenever `WS_EX_TRANSPARENT` flips so Windows updates cross-process hit-testing reliably. Legacy Direct3D Exclusive Fullscreen bypasses DWM and cannot be overlaid without DLL injection.
+6. **Gaming Mode click-through (`GamingHud`):** Toggle `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST` (preserving `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW`) and immediately call `SetWindowPos(hwnd, None, 0, 0, 0, 0, SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)` whenever `WS_EX_TRANSPARENT` flips so Windows updates cross-process hit-testing reliably (`304 x 26` DIP). Legacy DirectX 9 Exclusive Fullscreen bypasses DWM and requires Windowed or Borderless mode (no DLL injection).
 
 ## 4. Event-Driven Fullscreen Detection and Z-Order (Zero Polling)
 
-Register three out-of-context hooks at startup (and unhook cleanly on shutdown):
+Register four out-of-context hooks at startup (and unhook cleanly on shutdown):
 - `SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, None, Some(win_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)`
 - `SetWinEventHook(EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND, None, Some(win_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)`
 - `SetWinEventHook(EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZEEND, None, Some(win_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)`
+- `SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, None, Some(win_event_proc), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS)` (fast-filtered to `id_object == OBJID_WINDOW`, `id_child == CHILDID_SELF`, and `hwnd == GetForegroundWindow()`, with atomic coalescing before `PostMessageW`, catching same-window browser `F11` transitions with zero polling).
 - Also re-evaluate on `WM_DISPLAYCHANGE`, `WM_DPICHANGED`, and `WM_POWERBROADCAST` resume.
 
 ### Pure Classifier Rules
 1. Ignore Robi's own `HWND`, minimized (`IsIconic`), cloaked (`DWMWA_CLOAKED != 0`), shell windows (`Progman`, `WorkerW`, `Shell_TrayWnd`, `Shell_SecondaryTrayWnd`, `Windows.UI.Core.CoreWindow`), and windows on a different monitor from Robi.
 2. Honor `QUNS_RUNNING_D3D_FULL_SCREEN` and `QUNS_PRESENTATION_MODE` when the foreground window is on Robi's monitor.
-3. Never hide for maximized windows (`IsZoomed(fg) == TRUE`), including borderless Chromium/Electron windows and auto-hide taskbar setups.
+3. Reject windows that keep standard framing (`WS_CAPTION | WS_THICKFRAME`) or do not cover 100% of `rcMonitor`. Borderless windows dropping framing and covering 100% of `rcMonitor` classify as fullscreen even when `IsZoomed(fg) == TRUE` (such as Chrome/Edge `F11` entered from a maximized state), while normal maximized windows respecting `rcWork` or keeping framing remain excluded.
 4. Measure visible frame bounds via `DwmGetWindowAttribute(fg, DWMWA_EXTENDED_FRAME_BOUNDS, ...)` (falling back to `GetWindowRect` only if DWM fails) so invisible ~`8 px` resize shadows do not trigger false positives.
-5. Do not hide solely on `QUNS_BUSY` when the foreground window is zoomed or has standard framing (`WS_CAPTION` / `WS_THICKFRAME`).
-6. Honor the `hide_in_fullscreen` toggle (default `true`, configurable from the tray menu).
-7. When `gaming.enabled == true` and a fullscreen or borderless app is active on Robi's monitor, bypass `FullscreenHidden` and enter `GamingHud`.
+5. Honor the `hide_in_fullscreen` toggle (default `true`, configurable from the tray menu).
+6. While manual `GamingHud` is active, ignore `FullscreenHidden` transitions and keep the click-through HUD pinned above borderless fullscreen windows.
 
 ### Event-Driven `HWND_TOPMOST` Re-Assertion
 - Every `SetWindowPos` resize/reposition passes `HWND_TOPMOST` (never dropping Z-order).
@@ -87,7 +87,7 @@ All queries run strictly inside the Hardware tab worker thread and stop immediat
 | NPU (optional) | Attempt `PdhAddEnglishCounterW("\\NPU Engine(*)\\Utilization Percentage")` | Optional best-effort; silently hide badge if counter is absent |
 | Top 5 Processes | `CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)` + `Process32FirstW`/`NextW` + `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetProcessTimes` + `K32GetProcessMemoryInfo` | Skip PID `0` and `4` for user CPU/RAM deltas; access-denied system processes report `0%` without failing snapshot |
 
-`GamingHud` polls only `GlobalMemoryStatusEx` plus PDH (`GPU Engine` and `GPU Adapter Memory`) and skips `ToolHelp` process enumeration.
+`GamingHud` polls only `GetSystemTimes`, `GlobalMemoryStatusEx`, and PDH (`GPU Engine` and `GPU Adapter Memory`) and skips `ToolHelp` process enumeration.
 
 ### 5.1 Gaming Mode Notification Peek (Sender-Only, Stage 3)
 
