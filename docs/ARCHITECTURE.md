@@ -10,7 +10,7 @@ Robi separates UI orchestration, GPU rendering, module logic, and OS integration
 
 1. **UI Shell:** Top-level `HWND`, blocking `GetMessageW` event loop, system tray icon (`Shell_NotifyIconW`), global hotkeys (`RegisterHotKey`), event-driven fullscreen hook (`SetWinEventHook`), and spring/easing animation controller.
 2. **Render Engine:** Low-power Direct3D 11 device, Direct2D device context, DirectWrite text/layout factory, DirectComposition visual tree, and theme token resolver (Win11 Acrylic / Win10 translucent fallback).
-3. **Module Controllers:** Self-contained state machines for the 5 scoped modules: `pomodoro`, `hardware`, `brightness`, `currency`, and `ai_translate`.
+3. **Module Controllers:** Self-contained state machines for the 6 UI tabs (`pomodoro`, `hardware`, `quick_controls` + `brightness`, `currency`, `ai_translate`, `notes`) plus `gaming`, `lyrics`, and `updater`.
 4. **Platform Services:** Native `WinHTTP` client, atomic disk storage (`config.json` and `rates_cache.json`), and Windows DPAPI secret encryption (`CryptProtectData` / `CryptUnprotectData`).
 
 ### Zero-Bloat Dependency Policy
@@ -34,9 +34,14 @@ Banned dependencies: `tokio`, `reqwest`, `hyper`, `rustls`, `openssl`, `winit`, 
 - **Brightness worker (COM MTA):** Single reusable worker spawned when the Brightness tab opens and torn down on collapse (or after 30 seconds idle). Parks on an `std::sync::mpsc::Receiver` (`0.0%` CPU) so repeated debounced slider commits reuse the initialized `ROOT\WMI` connection without paying COM setup latency on each drag.
 - **Hardware worker:** Active strictly while `Expanded` on the Hardware tab or during `GamingHud`. In Tab 2 it wakes on `IDT_HW_POLL` (1x/second) to run full snapshot collection off the UI thread. In `GamingHud` it runs a lightweight `GamingSample` mode (`GetSystemTimes` + PDH `GPU Engine` + `GPU Adapter Memory` + `GlobalMemoryStatusEx` only; skips `CreateToolhelp32Snapshot` process enumeration). It releases `PdhCloseQuery` immediately upon exit.
 - **Gaming Notification worker (COM MTA):** Isolated dedicated MTA worker thread for `UserNotificationListener` (`NotificationChanged` first, falling back to `GetNotificationsAsync(Toast)` ID-diff on `0x80070490`) so notification RPCs never block the PDH hardware worker tick. Active strictly during `GamingHud`; torn down immediately on `GamingHud` exit, Gaming Mode OFF, `Disabled`, or `WM_POWERBROADCAST` suspend.
-- **Currency & AI/Translate workers:** One-shot threads spawned on cache-miss tab open, manual Refresh, or `Enter` submit. Each thread exits immediately after posting its result.
+- **SMTC Media worker (COM MTA):** Isolated MTA worker running `GlobalSystemMediaTransportControlsSessionManager::RequestAsync()` with RAII unsubscription guards for `CurrentSessionChanged`, `MediaPropertiesChanged`, `PlaybackInfoChanged`, and `TimelinePropertiesChanged`. Parks on `mpsc::Receiver::recv()` (`0.0%` CPU) and tears down when Lyrics is OFF, `Disabled`, suspended, or exiting.
+- **One-shot workers:** Currency, AI/Translate, Notes Summarize, LRCLIB Lyrics fetch (cancellation checked before each fallback HTTP request), and Update Checker (skipped under `--sleep` or `Disabled`). Each thread exits immediately after posting its result.
 
-Additional Gaming Mode timer: `IDT_GAMING_NOTIF_REVERT` (`11`, one-shot `3500 ms` to revert sender-only peek text).
+Additional timers:
+- `IDT_GAMING_NOTIF_REVERT` (`11`, one-shot `3500 ms` to revert sender-only peek text).
+- `IDT_NOTES_AUTOSAVE` (`12`, one-shot `800 ms` debounced note write, killed immediately on fire).
+- `IDT_LYRICS_DEBOUNCE` (`13`, one-shot `500 ms` track-change debounce/dedup).
+- `IDT_LYRICS_TICK` (`14`, `250 ms` line-advance tick active strictly while `Collapsed`, `Playing`, and synced lines are loaded).
 
 ### Worker-to-UI Communication
 Workers never mutate UI state directly. They push typed `WorkerEvent` enums into a shared `Arc<Mutex<VecDeque<WorkerEvent>>>` and signal the UI thread with `PostMessageW(hwnd, WM_APP_WORKER_EVENT, 0, 0)`. The UI thread drains the queue inside `wndproc`, discards events with outdated `generation` IDs, marks `state.is_dirty = true`, and paints once.
@@ -44,8 +49,12 @@ Workers never mutate UI state directly. They push typed `WorkerEvent` enums into
 | Custom Message | Constant | Purpose |
 | --- | --- | --- |
 | `WM_APP_TRAY` | `WM_APP + 1` | Tray icon click, double-click, and context menu callback |
-| `WM_APP_WORKER_EVENT` | `WM_APP + 2` | Wake main thread to drain `VecDeque<WorkerEvent>` |
-| `WM_APP_DPI_SYNC` | `WM_APP + 3` | Deferred layout sync after monitor change or display reset |
+| `WM_APP_FULLSCREEN_CHECK` | `WM_APP + 2` | Coalesced fullscreen re-evaluation from `SetWinEventHook` |
+| `WM_APP_WORKER_EVENT` | `WM_APP + 3` | Wake main thread to drain `VecDeque<WorkerEvent>` |
+| `WM_APP_EDIT_SUBMIT` | `WM_APP + 4` | Single-line `EDIT` Enter submit notification |
+| `WM_APP_EDIT_ESCAPE` | `WM_APP + 5` | Owned `EDIT` Escape collapse notification |
+| `WM_APP_EDIT_CHANGED` | `WM_APP + 6` | `EN_CHANGE` notification (suppressed during programmatic updates) |
+| `WM_APP_EDIT_FOCUS_LOST` | `WM_APP + 7` | Owned popup `EDIT` focus lost outside main window |
 
 ## 3. State Machine Diagram
 
@@ -85,11 +94,12 @@ stateDiagram-v2
         Hardware --> Brightness : Tab 3 (close PDH + KillTimer)
         Brightness --> Currency : Tab 4 (lazy cache check)
         Currency --> TranslateAI : Tab 5 (show EDIT)
-        TranslateAI --> Pomodoro : Tab 1 (hide EDIT)
+        TranslateAI --> Notes : Tab 6 (show multiline EDIT)
+        Notes --> Pomodoro : Tab 1 (flush & hide EDIT)
     }
 ```
 
-Transition invariant: entering `Disabled` calls `ShowWindow(SW_HIDE)`, kills `IDT_ANIMATION`, `IDT_HW_POLL`, `IDT_POMODORO_UI`, `IDT_BRIGHTNESS_DEBOUNCE`, and `IDT_GAMING_NOTIF_REVERT`, closes PDH, detaches the notification worker, clears `WS_EX_TRANSPARENT` with `SWP_FRAMECHANGED`, sets cancellation flags to `true`, and parks on `GetMessageW`. `GamingHud` ignores `FullscreenHidden` transitions while active, and startup always lands in `Collapsed` (`gaming.enabled` is not auto-activated on launch).
+Transition invariant: entering `Disabled` calls `ShowWindow(SW_HIDE)`, kills all active timers (`IDT_ANIMATION`, `IDT_HW_POLL`, `IDT_POMODORO_UI`, `IDT_BRIGHTNESS_DEBOUNCE`, `IDT_GAMING_NOTIF_REVERT`, `IDT_NOTES_AUTOSAVE`, `IDT_LYRICS_DEBOUNCE`, `IDT_LYRICS_TICK`), flushes dirty notes, closes PDH, detaches the notification and SMTC workers, clears `WS_EX_TRANSPARENT` with `SWP_FRAMECHANGED`, sets cancellation flags to `true`, and parks on `GetMessageW`. `GamingHud` ignores `FullscreenHidden` transitions while active, and startup always lands in `Collapsed` (`gaming.enabled` is not auto-activated on launch).
 
 ## 4. Direct2D + DirectWrite + DirectComposition Pipeline
 
@@ -99,11 +109,11 @@ Before creating any D3D11 device, enumerate adapters via `IDXGIFactory6::EnumAda
 ### Rendering Chain
 1. `ID3D11Device` + `IDXGIDevice` (`D3D11_CREATE_DEVICE_BGRA_SUPPORT`).
 2. `ID2D1Factory1` -> `ID2D1Device` -> `ID2D1DeviceContext`.
-3. `IDWriteFactory` (shared font collection and cached `IDWriteTextFormat` objects).
-4. `IDXGISwapChain1` created with `CreateSwapChainForComposition` at `ceil(444 * dpi_scale) x ceil(316 * dpi_scale)` (includes overshoot margin for spring animations), `DXGI_FORMAT_B8G8R8A8_UNORM`, `DXGI_ALPHA_MODE_PREMULTIPLIED`, `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`, `BufferCount = 2`. Never resized during animation ticks.
+3. `IDWriteFactory` with `src/render/dwrite.rs` resolving `general.font_family` through `GetSystemFontCollection` + `FindFamilyName` using the deduplicated fallback chain `[configured, "Hitmarker Text", "Hitmarker", "Bahnschrift", "Segoe UI Variable", "Segoe UI Variable Text", "Segoe UI"]`. Cached `IDWriteTextFormat` objects rebuild live when the user picks a font from the Tray submenu without restarting Robi.
+4. `IDXGISwapChain1` created with `CreateSwapChainForComposition` at `ceil(444 * dpi_scale) x ceil(316 * dpi_scale)` (includes overshoot margin for spring animations and fits the fixed `420 x 28` DIP Synced Lyrics pill without resizing), `DXGI_FORMAT_B8G8R8A8_UNORM`, `DXGI_ALPHA_MODE_PREMULTIPLIED`, `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL`, `BufferCount = 2`. Never resized during animation ticks.
 5. `IDCompositionDevice` -> `IDCompositionTarget` (`CreateTargetForHwnd`) -> `IDCompositionVisual` (`SetContent(swap_chain)`) + `IDCompositionRectangleClip` (`visual.SetClip(clip)` for animated rounded bounds with zero swap-chain thrashing).
 6. Direct2D target bitmap wraps the swap chain back buffer with the active monitor DPI (`SetDpi(dpi, dpi)`).
-7. When hover-peek or collapse settles, `KillTimer` executes immediately and `SetWindowPos` shrinks the `HWND` bounds once to exact `56 x 28` DIP (idle), `180 x 28` DIP (peek), or `420 x 296` DIP (expanded) for cross-process click-through safety.
+7. When hover-peek or collapse settles, `KillTimer` executes immediately and `SetWindowPos` shrinks the `HWND` bounds once to exact `56 x 28` DIP (idle), `180 x 28` DIP (peek), `420 x 28` DIP (active Synced Lyrics pill, zero per-line resize), or `420 x 296` DIP (expanded) for cross-process click-through safety.
 
 ### Dirty-Flag Drawing and Device-Lost Recovery
 - Painting runs exclusively inside `WM_PAINT` (triggered by `InvalidateRect` when `state.is_dirty == true`).
@@ -116,14 +126,20 @@ Robi requires text editing in Currency (amount box) and Translate/AI (prompt inp
 
 | Option | Pros | Cons | Decision |
 | --- | --- | --- | --- |
-| Borderless Win32 `EDIT` inside an **owned popup `HWND`** (`WS_POPUP`, owner = main `HWND`) | Avoids invisible GDI child rendering on `WS_EX_NOREDIRECTIONBITMAP`; keeps native cursor, selection, `Ctrl+C/V/A/Z`, undo, IME composition, accessibility, and `0 KB` binary overhead | Needs dark styling (`WM_CTLCOLOREDIT`), font sync on DPI change, and tight sync to input-well screen coords while Tab 4/5 is visible | **Selected** |
+| Borderless Win32 `EDIT` inside an **owned popup `HWND`** (`WS_POPUP`, owner = main `HWND`) | Avoids invisible GDI child rendering on `WS_EX_NOREDIRECTIONBITMAP`; keeps native cursor, selection, `Ctrl+C/V/A/Z`, undo, IME composition, accessibility, and `0 KB` binary overhead | Needs dark styling (`WM_CTLCOLOREDIT`), font sync on DPI/font change, and tight sync to input-well screen coords while Tab 4/5/6 is visible | **Selected** |
 | Direct child `EDIT` on `WS_EX_NOREDIRECTIONBITMAP` | Single `HWND` | GDI child renders invisibly on `WS_EX_NOREDIRECTIONBITMAP` | Rejected |
 | Custom DirectWrite + IMM32 editor | Single render surface with zero child `HWND` | High complexity for bidirectional text, IME candidate positioning, clipboard, selection math, and accessibility; bug-prone | Rejected |
 
+**Dual child `EDIT` host:** Because Win32 ignores toggling `ES_MULTILINE` after window creation, the owned `WS_POPUP` hosts two sibling child `EDIT` controls:
+- `edit_single` (`ES_AUTOHSCROLL`) for Currency amount, masked DPAPI API key, Translate, and Ask AI prompts.
+- `edit_multi` (`ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN`, `EM_SETLIMITTEXT = 8000`, `EM_LINESCROLL` wheel scrolling) shown strictly on Tab 6 (`Notes`).
+- A `SUPPRESS_CHANGE` guard wraps programmatic `SetWindowTextW` calls so tab/note switches never fire spurious `EN_CHANGE` events or disk writes.
+- Both controls receive the DirectWrite-resolved font family truncated safely to `<= 31` UTF-16 code units (`LF_FACESIZE - 1`) for GDI `CreateFontW`.
+
 **Focus protocol:**
 - Main `HWND` uses `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` while collapsed (never steals focus).
-- Expanding via hotkey or explicit user click clears `WS_EX_NOACTIVATE` and calls `SetForegroundWindow(hwnd)` so local shortcuts (`Esc`, `1` to `5`, `Tab`) work reliably.
-- In `WM_ACTIVATE(WA_INACTIVE)` on the main `HWND`, inspect `HWND(lparam)` and do NOT collapse when focus moves into the owned popup `EDIT` host (or its child `EDIT`). Conversely, the popup host triggers collapse on `WA_INACTIVE` only when focus moves outside the main `HWND`.
+- Expanding via hotkey or explicit user click clears `WS_EX_NOACTIVATE` and calls `SetForegroundWindow(hwnd)` so local shortcuts (`Esc`, `1` to `6`, `Tab`) work reliably.
+- In `WM_ACTIVATE(WA_INACTIVE)` on the main `HWND`, inspect `HWND(lparam)` and do NOT collapse when focus moves into the owned popup `EDIT` host or either child `EDIT` (`edit_single`, `edit_multi`). Conversely, the popup host triggers collapse on `WA_INACTIVE` only when focus moves outside the main `HWND`.
 - Collapsing immediately restores `WS_EX_NOACTIVATE` and hides (`SW_HIDE`) the owned popup `EDIT` window.
 - Entering `GamingHud` hides the popup `EDIT`, keeps `WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW`, sets `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST`, calls `SetWindowPos` with `SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE` on every `WS_EX_TRANSPARENT` toggle, and snaps the static pill (`304 x 26` DIP, `13 DIP` radius, `top_center` or `top_right`, `y = 6`) with zero animation timers.
 - Pomodoro completion auto-expand alerts keep `WS_EX_NOACTIVATE` so alerts never yank focus from active games or editors.
@@ -146,8 +162,10 @@ Write JSON to `<file>.tmp`, flush to disk, and replace the target atomically via
     "idle_style": "compact",
     "idle_timeout_secs": 15,
     "oled_pixel_shift": true,
+    "hide_in_fullscreen": true,
     "autostart_enabled": false,
-    "show_pomodoro_minutes_collapsed": false
+    "show_pomodoro_minutes_collapsed": false,
+    "font_family": "Hitmarker Text"
   },
   "hotkeys": {
     "toggle_expand": "Ctrl+Alt+Space",
@@ -180,9 +198,49 @@ Write JSON to `<file>.tmp`, flush to disk, and replace the target atomically via
     "ollama_endpoint": "http://localhost:11434/v1/chat/completions",
     "ollama_model": "gemma3:4b",
     "translate_target_lang": "English"
+  },
+  "updates": {
+    "check_enabled": true,
+    "last_checked_unix": 0,
+    "dismissed_version": ""
+  },
+  "lyrics": {
+    "enabled": false
   }
 }
 ```
+
+### `notes.json` Schema
+```json
+{
+  "schema_version": 1,
+  "active_id": 1,
+  "notes": [
+    {
+      "id": 1,
+      "title": "Note 1",
+      "body": "",
+      "summary": "",
+      "updated_at_unix": 0
+    }
+  ]
+}
+```
+Stores exactly 5 slots (`id = 1..=5`), clamping each `body` to `8,000` Unicode scalar values with LF line endings.
+
+### `lyrics_cache.json` Schema
+```json
+{
+  "schema_version": 1,
+  "entries": [
+    {
+      "key": "artist\u001ftitle",
+      "content": { "Synced": [[12340, "Example lyric line"]] }
+    }
+  ]
+}
+```
+Caches up to 50 resolved tracks (`Synced` or `Plain`). `NotFound` results stay in memory (`session_misses`) and are never written to disk; legacy `NotFound` entries are stripped on load.
 
 ### `rates_cache.json` Schema
 ```json
@@ -210,59 +268,62 @@ Rates are stored as raw JSON decimal strings (parsed from Frankfurter v2 numeric
 
 Note: DPAPI protects secrets against other Windows user accounts and offline file extraction, binding the ciphertext to the current user profile.
 
-## 7. Proposed `src/` Directory Layout
-
-This tree is a blueprint only. Do not create `Cargo.toml` or `src/*.rs` files during the documentation phase.
+## 7. `src/` Directory Layout
 
 ```text
 src/
   main.rs                 # WinMain entry, single-instance mutex, DPI init, GetMessageW loop
   app.rs                  # Top-level App state, WndProc dispatch, worker event drain
-  state.rs                # AppMode enum, Tab enum, WorkerEvent, RequestId generation
+  state.rs                # AppMode enum, Tab enum (1..6), HoverTarget, AppState
   win32/
     mod.rs                # Shared RobiError type, HRESULT/GetLastError helpers
-    guards.rs             # RAII guards (Handle, Hwnd, GdiObj, PdhQuery, WinHttp, Dpapi, Com)
-    window.rs             # Window class, WS_EX_NOREDIRECTIONBITMAP styles, WM_DPICHANGED
-    tray.rs               # Shell_NotifyIconW icon, tooltip, context menu, balloons
+    guards.rs             # RAII guards (Handle, Hwnd, Hmenu, GdiObj, PdhQuery, WinHttp, Dpapi, Com)
+    window.rs             # Window class, WS_EX_NOREDIRECTIONBITMAP styles, timers, WM_DPICHANGED
+    tray.rs               # Shell_NotifyIconW icon, tooltip, context menu, Font submenu, balloons
     hotkey.rs             # RegisterHotKey / UnregisterHotKey and string parser
     fullscreen.rs         # SetWinEventHook + SHQueryUserNotificationState detector
     hardware.rs           # GetSystemTimes, RAM, passive PDH GPU/NPU, ToolHelp, End Task
     display.rs            # QueryDisplayConfig, WMI (ROOT\WMI), and DXVA2 DDC/CI wrapper
     radios.rs             # WinRT Radios, WLAN SSID (bounded), Bluetooth connected name
     audio_ctrl.rs         # Core Audio IAudioEndpointVolume + callback guards (Tab 3 only)
-    edit_ctrl.rs          # Owned popup HWND hosting dark-styled Win32 EDIT (Phase 4)
+    edit_ctrl.rs          # Owned popup HWND hosting edit_single and edit_multi Win32 EDIT
     http_winhttp.rs       # Synchronous WinHTTP HTTPS/HTTP GET/POST with timeouts
     dpapi.rs              # CryptProtectData / CryptUnprotectData + Base64 helper
     audio.rs              # Lightweight PlaySoundW (SND_ALIAS | SND_ASYNC | SND_NODEFAULT)
     autostart.rs          # Non-admin HKCU\...\Run registry helper with OwnedHkey
-    notifications.rs      # Stage 3: isolated MTA UserNotificationListener wrapper
+    notifications.rs      # Isolated MTA UserNotificationListener wrapper
+    media_smtc.rs         # Isolated MTA WinRT SMTC event listener with RAII guards
   render/
     mod.rs                # Renderer struct, dirty-flag Present/Commit, device-lost rebuild
     dcomp.rs              # D3D11 low-power adapter + DXGI swap chain + DirectComposition
     eyes.rs               # Robi Eyes state machine, 200ms blink curve, Direct2D draw
-    dwrite.rs             # Font family fallback, tnum features, text layout cache
-    theme.rs              # RtlGetVersion check, Win11 Acrylic vs Win10 color tokens
-    animation.rs          # Cubic-out easing, SetTimer / mandatory KillTimer cutoff
+    dwrite.rs             # System font fallback resolver, tnum & ellipsis TextFormats
+    animation.rs          # Cubic/spring easing, SetTimer / mandatory KillTimer cutoff
     views/
       mod.rs              # Shared widget primitives (DipRect, draw_text, tabular layout)
-      collapsed.rs        # Collapsed pill and OLED hairline renderer
+      collapsed.rs        # Fixed 420x28 Synced Lyrics collapsed pill renderer
       gaming_hud.rs       # Static click-through GamingHud pill renderer
       pomodoro.rs         # Tab 1 layout and hit-testing
       hardware.rs         # Tab 2 metric cards and Top 5 process rows
       quick_controls.rs     # Tab 3 3x2 tiles, brightness + volume sliders, footer
       currency.rs         # Tab 4 converter controls, multi-quote strip, date footer
       ai_translate.rs     # Tab 5 mode toggle, response view, error banners
+      notes.rs            # Tab 6 note slots, multiline editor well, summary preview
   modules/
-    mod.rs                # Module lifecycle trait hooks (on_enter_tab, on_exit_tab, on_sleep)
+    mod.rs                # WorkerEvent enum, WorkerEventQueue, UiNotifier
     gaming.rs             # Gaming Mode state, HUD formatting, allowlist & coalescing
     pomodoro.rs           # Instant-based state machine, sleep/resume math
     hardware.rs           # GetSystemTimes, GlobalMemoryStatusEx, PDH GPU, ToolHelp, End Task
     brightness.rs         # QueryDisplayConfig detector, WMI MTA worker, DXVA2 DDC/CI
     quick_controls.rs     # Tab 3 radio toggle coalesce, power status, audio worker handle
     currency.rs           # Frankfurter v2 client, decimal math, TTL cache check
-    ai_translate.rs       # Gemini Free Tier & Ollama, 3-layer quota & anti-trap guardrails
+    ai_translate.rs       # Shared Gemini Free Tier / Ollama client, 3-layer guardrails
+    notes.rs              # 5-slot notes state, debounced auto-save, AI summarize worker
+    lyrics.rs             # YouTube metadata cleanup, split fallback, LRC parser, 50-track cache
+    updater.rs            # One-shot GitHub Releases SemVer checker and URL validator
   storage/
     mod.rs                # Portable vs %APPDATA% path resolver, atomic MoveFileExW writer
     config.rs             # config.json serde schema, validation, defaults
     rates_cache.rs        # rates_cache.json serde schema, TTL evaluation
+    notes.rs              # notes.json serde schema, 8000-char clamp, slot normalization
 ```

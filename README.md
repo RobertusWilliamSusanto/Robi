@@ -9,16 +9,24 @@ Robi (`robi.exe`) is a native Rust Dynamic Island utility for Windows 10 (2004+,
 ## Highlights
 - **Single native executable under 1 MB:** No Electron, Tauri, WebView2, Chromium, or async runtime.
 - **Battery first:** Zero background polling, hybrid-GPU-safe PDH queries, and temporary `SetTimer`/`KillTimer` animations.
-- **100% `$0` budget:** Free Frankfurter v2 exchange rates (no key), Google Gemini Free Tier BYOK (no credit card), and optional offline Ollama.
-- **Fullscreen aware & click-through:** Auto-hides on fullscreen apps, games, and video using `SetWinEventHook` + `SHQueryUserNotificationState`. Shrinks to tight `180 x 28` DIP bounds when collapsed.
+- **100% `$0` budget:** Free Frankfurter v2 exchange rates (no key), Google Gemini Free Tier BYOK (no credit card), optional offline Ollama, LRCLIB synced lyrics, and GitHub Releases update checks.
+- **Fullscreen aware & click-through:** Auto-hides on fullscreen apps, games, and video using `SetWinEventHook` + `SHQueryUserNotificationState`. Shrinks to tight `56 x 28` DIP bounds when idle, `180 x 28` DIP on hover-peek, and `420 x 28` DIP while Synced Lyrics plays.
 
 ## Modules and Robi Eyes
 1. **Focus (Pomodoro):** Monotonic `Instant` timer with UTC sleep/resume reconciliation, `25/5`, `50/10`, and `15/3` presets, tray balloon notification, and non-activating 8s alert.
 2. **Hardware Monitor:** Active-tab-only CPU %, RAM (`used/total GB`), passive PDH GPU % (never wakes sleeping dGPUs), optional Battery/NPU chips, Top 5 processes (`CPU` | `RAM`), and safe 2-step **End Task** blocking critical OS processes.
-3. **Display Brightness:** Detects internal laptop panels (`ROOT\WMI`) and external monitors (DXVA2 DDC/CI) with `65 ms` latest-wins debounced worker execution.
+3. **Quick Controls & Brightness (`Quick`):** Wi-Fi/Bluetooth toggles, Core Audio volume slider and mute, allowlisted `ms-settings:` launchers, plus internal laptop panel (`ROOT\WMI`) and external monitor (DXVA2 DDC/CI) brightness with `65 ms` debounced worker execution.
 4. **Currency (`FX`):** Frankfurter API v2 (`https://api.frankfurter.dev/v2`) parsed with fixed-point `i128` decimals, 60-minute disk cache, exact fixing date, and offline fallback badge.
 5. **Quick Translate & Ask AI (`Ask`):** On-demand only on `Enter`. Includes lazy inline onboarding, Windows DPAPI encrypted key storage, 3-layer quota and anti-trap guardrails, and optional local Ollama (`http://localhost:11434/v1/chat/completions`).
+6. **Quick Notes (`Notes`):** 5 note slots stored atomically in `notes.json`, up to `8,000` chars per note in a multiline editor with `800 ms` debounced auto-save, on-demand AI summarization (3 to 5 plain-text bullets via Gemini Free Tier or local Ollama with `<note_content>` prompt-injection guardrails), and one-click `Copy summary`.
 - **Robi Eyes:** Capsule mascot in the collapsed pill with 5 states (`Open`, `Blink`, `Happy` green arcs on break, `Focus` orange, `Sleepy` lines after 10s idle).
+
+## Synced Lyrics
+Toggle **Synced Lyrics** from the System Tray menu (off by default).
+- **Zero-OAuth SMTC integration:** Reads playback state event-driven via WinRT `GlobalSystemMediaTransportControlsSessionManager` on an isolated COM MTA thread. Works with Spotify Desktop, YouTube Music (browser/PWA), and any Windows SMTC media player.
+- **LRCLIB fetcher with fallback:** Calls `https://lrclib.net/api/get` first. On `404`, strips YouTube channel suffixes (`- Topic`) and video tags, splits `Artist - Title` or reversed `Title - Artist` titles, and queries `/api/search` with title and `20 s` duration-mismatch guards.
+- **Caching:** Stores up to 50 resolved tracks atomically in `lyrics_cache.json`. Missing results stay in memory for the current session only.
+- **Fixed-width pill & zero idle CPU:** Renders lines in a fixed `420 x 28` DIP collapsed pill with DirectWrite ellipsis trimming and zero per-line resize. `IDT_LYRICS_TICK` (`250 ms`) runs only when collapsed and playing synced lyrics, stopping immediately on Pause, Stop, Expanded, Fullscreen, Gaming HUD, Sleep, or suspend.
 
 ## Gaming Mode
 Robi includes a direct manual **Mini HUD** toggled with `Ctrl+Alt+G`, the System Tray menu, or the compact `Gaming` chip inside Tab 2 (`Hardware`). You can switch its anchor between `top_center` and `top_right` from the tray menu or `config.json` (`gaming.hud_position`).
@@ -28,9 +36,12 @@ Robi includes a direct manual **Mini HUD** toggled with `Ctrl+Alt+G`, the System
 
 ## OLED-Safe Idle Modes and System Tray
 Right-click the System Tray icon to switch:
-- **Idle: Compact** (default `180 x 28` DIP pill with Robi Eyes).
+- **Idle: Compact** (default `56 x 28` DIP pill with Robi Eyes, `180 x 28` DIP on hover-peek).
 - **Idle: Hairline** (shrinks to `120 x 3` DIP bar at `30%` opacity after timeout; eyes hidden).
 - **Idle: Auto-Hide** (stops rendering lit pixels; wakes on top-center hover or hotkey).
+- **Synced Lyrics** (enables or disables SMTC listener and `420 x 28` DIP lyrics pill).
+- **Font** submenu (`Hitmarker Text` default fallback chain, `Hitmarker`, `Bahnschrift`, `Segoe UI Variable`, `Consolas`, or a custom family edited in `config.json`). No `.ttf` files are bundled; font changes reload DirectWrite and the `EDIT` control live without restarting Robi.
+- **Check for Updates** (manual one-shot check against GitHub Releases; startup checks run once every 24h unless disabled or launched with `--sleep`). When a newer release exists, a compact `Open | Dismiss` banner appears inside the Expanded card with strict release URL prefix validation and no auto-downloader.
 - **Start with Windows** (non-admin `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`).
 - **Sleep / Wake up** (hides pill and kills all timers instantly without restarting).
 
@@ -47,7 +58,7 @@ If Windows Defender SmartScreen displays "Windows protected your PC" on first la
 2. Confirm the publisher matches your verified download, then click **Run anyway**.
 
 ## Portable Mode
-Config and cached rates default to `%APPDATA%\Robi\`. Place an empty file named `robi.portable` beside `robi.exe` to store `config.json` and `rates_cache.json` inside `.\data\` instead.
+Config and caches default to `%APPDATA%\Robi\`. Place an empty file named `robi.portable` beside `robi.exe` to store `config.json`, `rates_cache.json`, `notes.json`, and `lyrics_cache.json` inside `.\data\` instead.
 
 ## `$0` Gemini AI Studio Setup (Optional)
 Tabs 1 through 4 require no account or API key. To enable Tab 5 (`Ask`):
@@ -67,9 +78,9 @@ To run 100% offline instead, click **Use local Ollama (offline)** with Ollama li
 | Global | `Ctrl+Alt+Q` | Expand directly to `Ask` and focus input |
 | Global | `Ctrl+Alt+G` | Toggle Gaming Mode Mini HUD |
 | Expanded | `Esc` | Collapse pill |
-| Expanded | `1` to `5` | Switch tabs (outside text input) |
+| Expanded | `1` to `6` | Switch tabs (outside text input) |
 | Expanded | `Tab` / `Shift+Tab` | Cycle tabs |
-| Text input | `Enter` / `Ctrl+A` | Submit / Select all |
+| Text input | `Enter` / `Ctrl+A` | Submit (single-line) or newline (Notes) / Select all |
 
 ## Build From Source
 
