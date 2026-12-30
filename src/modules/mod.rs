@@ -3,8 +3,11 @@ pub mod brightness;
 pub mod currency;
 pub mod gaming;
 pub mod hardware;
+pub mod lyrics;
+pub mod notes;
 pub mod pomodoro;
 pub mod quick_controls;
+pub mod updater;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -71,6 +74,12 @@ pub enum WorkerEvent {
         result: Result<String, String>,
         status_tone: ai_translate::StatusTone,
     },
+    NoteSummary {
+        generation: u64,
+        note_id: u32,
+        result: Result<String, String>,
+        status_tone: ai_translate::StatusTone,
+    },
     RadiosSnapshot {
         generation: u64,
         snapshot: RadiosSnapshot,
@@ -79,6 +88,20 @@ pub enum WorkerEvent {
         generation: u64,
         volume_pct: Option<u8>,
         muted: bool,
+    },
+    UpdateChecked {
+        generation: u64,
+        manual: bool,
+        outcome: updater::UpdateCheckOutcome,
+    },
+    MediaUpdate {
+        generation: u64,
+        snapshot: Option<crate::win32::media_smtc::MediaSnapshot>,
+    },
+    LyricsFetched {
+        generation: u64,
+        track_key: String,
+        result: Result<lyrics::LyricsContent, String>,
     },
 }
 

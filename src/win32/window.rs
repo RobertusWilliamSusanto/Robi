@@ -54,6 +54,9 @@ pub const IDT_HW_POLL: usize = 8;
 pub const IDT_IDLE_STYLE: usize = 9;
 pub const IDT_HOVER_LEAVE: usize = 10;
 pub const IDT_GAMING_NOTIF_REVERT: usize = 11;
+pub const IDT_NOTES_AUTOSAVE: usize = 12;
+pub const IDT_LYRICS_DEBOUNCE: usize = 13;
+pub const IDT_LYRICS_TICK: usize = 14;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonitorLayout {

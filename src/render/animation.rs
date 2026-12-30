@@ -5,6 +5,7 @@ pub const SWAP_H_DIP: f32 = 316.0;
 
 pub const COLLAPSED_IDLE_W_DIP: f32 = 56.0;
 pub const COLLAPSED_POMO_W_DIP: f32 = 88.0;
+pub const COLLAPSED_LYRICS_W_DIP: f32 = 420.0;
 pub const HOVER_PEEK_W_DIP: f32 = 180.0;
 pub const HOVER_PEEK_WIN_W_DIP: f32 = 196.0;
 
@@ -60,6 +61,16 @@ impl AnimFrame {
             } else {
                 COLLAPSED_IDLE_W_DIP
             },
+            height_dip: COLLAPSED_H_DIP,
+            radius_dip: COLLAPSED_R_DIP,
+            content_opacity: 0.0,
+            peek_label_opacity: 0.0,
+        }
+    }
+
+    pub const fn lyrics_collapsed() -> Self {
+        Self {
+            width_dip: COLLAPSED_LYRICS_W_DIP,
             height_dip: COLLAPSED_H_DIP,
             radius_dip: COLLAPSED_R_DIP,
             content_opacity: 0.0,
@@ -276,5 +287,12 @@ mod tests {
         let (fend, settled) = anim.sample(t0 + Duration::from_millis(185));
         assert!(settled);
         assert_eq!(fend, AnimFrame::EXPANDED);
+    }
+
+    #[test]
+    fn lyrics_pill_width_matches_card_and_fits_swap_chain() {
+        const { assert!(COLLAPSED_LYRICS_W_DIP <= SWAP_W_DIP) };
+        assert_eq!(COLLAPSED_LYRICS_W_DIP, 420.0);
+        assert_eq!(AnimFrame::lyrics_collapsed().width_dip, 420.0);
     }
 }

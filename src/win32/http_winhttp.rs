@@ -36,6 +36,18 @@ impl HttpTimeouts {
         send_ms: 5_000,
         receive_ms: 15_000,
     };
+    pub const UPDATE: Self = Self {
+        resolve_ms: 4_000,
+        connect_ms: 5_000,
+        send_ms: 5_000,
+        receive_ms: 5_000,
+    };
+    pub const LYRICS: Self = Self {
+        resolve_ms: 4_000,
+        connect_ms: 5_000,
+        send_ms: 5_000,
+        receive_ms: 6_000,
+    };
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -104,7 +116,7 @@ pub fn http_request(
     }
     let parsed = parse_http_url(url)?;
 
-    let agent = wide_null("Robi/0.1");
+    let agent = wide_null(concat!("Robi/", env!("CARGO_PKG_VERSION")));
     // SAFETY: Prefers automatic Windows proxy detection; falls back to default proxy if unsupported.
     let raw_session = unsafe {
         WinHttpOpen(

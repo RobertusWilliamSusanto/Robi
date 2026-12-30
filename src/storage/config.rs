@@ -10,6 +10,7 @@ pub const DEFAULT_GEMINI_MODEL: &str = "gemini-3.5-flash-lite";
 pub const ALT_GEMINI_MODEL: &str = "gemini-3.8-flash";
 pub const DEFAULT_OLLAMA_ENDPOINT: &str = "http://localhost:11434/v1/chat/completions";
 pub const DEFAULT_OLLAMA_MODEL: &str = "gemma3:4b";
+pub const DEFAULT_FONT_FAMILY: &str = "Hitmarker Text";
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -21,6 +22,8 @@ pub struct AppConfig {
     pub pomodoro: PomodoroConfig,
     pub currency: CurrencyConfig,
     pub ai: AiConfig,
+    pub updates: UpdatesConfig,
+    pub lyrics: LyricsConfig,
 }
 
 impl Default for AppConfig {
@@ -33,6 +36,8 @@ impl Default for AppConfig {
             pomodoro: PomodoroConfig::default(),
             currency: CurrencyConfig::default(),
             ai: AiConfig::default(),
+            updates: UpdatesConfig::default(),
+            lyrics: LyricsConfig::default(),
         }
     }
 }
@@ -46,6 +51,7 @@ pub struct GeneralConfig {
     pub hide_in_fullscreen: bool,
     pub autostart_enabled: bool,
     pub show_pomodoro_minutes_collapsed: bool,
+    pub font_family: String,
 }
 
 impl Default for GeneralConfig {
@@ -57,6 +63,7 @@ impl Default for GeneralConfig {
             hide_in_fullscreen: true,
             autostart_enabled: false,
             show_pomodoro_minutes_collapsed: false,
+            font_family: DEFAULT_FONT_FAMILY.to_string(),
         }
     }
 }
@@ -165,6 +172,30 @@ impl Default for AiConfig {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UpdatesConfig {
+    pub check_enabled: bool,
+    pub last_checked_unix: u64,
+    pub dismissed_version: String,
+}
+
+impl Default for UpdatesConfig {
+    fn default() -> Self {
+        Self {
+            check_enabled: true,
+            last_checked_unix: 0,
+            dismissed_version: String::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LyricsConfig {
+    pub enabled: bool,
+}
+
 pub fn config_path(dir: &Path) -> PathBuf {
     dir.join(CONFIG_FILE_NAME)
 }
@@ -199,12 +230,17 @@ mod tests {
         assert_eq!(cfg.gaming.hud_position, "top_center");
         assert!(cfg.gaming.notify_peek_enabled);
         assert!(cfg.gaming.notify_app_allowlist.is_empty());
+        assert!(cfg.updates.check_enabled);
+        assert_eq!(cfg.updates.last_checked_unix, 0);
+        assert!(cfg.updates.dismissed_version.is_empty());
+        assert!(!cfg.lyrics.enabled);
+        assert_eq!(cfg.general.font_family, DEFAULT_FONT_FAMILY);
 
         let json = serde_json::to_string(&cfg).unwrap();
         let back: AppConfig = serde_json::from_str(&json).unwrap();
         assert_eq!(back, cfg);
 
-        // Missing fields fall back to defaults (including legacy configs without gaming/toggle_gaming).
+        // Missing fields fall back to defaults (including legacy configs without gaming/updates/lyrics).
         let partial: AppConfig = serde_json::from_str(
             r#"{"schema_version":1,"hotkeys":{"toggle_expand":"Ctrl+Alt+Space"}}"#,
         )
@@ -214,6 +250,11 @@ mod tests {
         assert_eq!(partial.hotkeys.toggle_gaming, "Ctrl+Alt+G");
         assert!(!partial.gaming.enabled);
         assert_eq!(partial.gaming.hud_position, "top_center");
+        assert!(partial.updates.check_enabled);
+        assert_eq!(partial.updates.last_checked_unix, 0);
+        assert!(partial.updates.dismissed_version.is_empty());
+        assert!(!partial.lyrics.enabled);
+        assert_eq!(partial.general.font_family, DEFAULT_FONT_FAMILY);
     }
 
     #[test]

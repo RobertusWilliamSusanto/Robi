@@ -1,7 +1,9 @@
 pub mod ai_translate;
+pub mod collapsed;
 pub mod currency;
 pub mod gaming_hud;
 pub mod hardware;
+pub mod notes;
 pub mod pomodoro;
 pub mod quick_controls;
 
@@ -37,6 +39,10 @@ impl DipRect {
 
     pub fn width(self) -> f32 {
         self.right - self.left
+    }
+
+    pub fn height(self) -> f32 {
+        self.bottom - self.top
     }
 
     pub fn to_d2d(self) -> D2D_RECT_F {

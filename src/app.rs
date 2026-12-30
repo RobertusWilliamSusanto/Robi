@@ -19,15 +19,18 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::modules::ai_translate::{AiMode, StatusTone, AI_STUDIO_URL};
 use crate::modules::currency::now_unix_secs;
 use crate::modules::gaming::{GamingEventOutcome, HudPosition};
+use crate::modules::lyrics::now_unix_ms;
 use crate::modules::pomodoro::{now_utc_secs, PomodoroEyeCue};
-use crate::modules::{UiNotifier, WorkerEventQueue};
+use crate::modules::updater::{self, UpdateAction, UpdateCheckOutcome};
+use crate::modules::{UiNotifier, WorkerEvent, WorkerEventQueue};
 use crate::render::animation::{
     AnimFrame, AnimKind, MorphAnim, ANIM_TICK_MS, AUTOHIDE_HOTZONE_H_DIP, AUTOHIDE_HOTZONE_W_DIP,
-    AUTOHIDE_TOP_DIP, COLLAPSED_H_DIP, COLLAPSED_IDLE_W_DIP, COLLAPSED_POMO_W_DIP,
-    COLLAPSED_TOP_DIP, EXPANDED_H_DIP, EXPANDED_TOP_DIP, EXPANDED_W_DIP, HAIRLINE_H_DIP,
-    HAIRLINE_TOP_DIP, HAIRLINE_W_DIP, HOVER_LEAVE_DEBOUNCE_MS, HOVER_PEEK_WIN_W_DIP,
-    HOVER_PEEK_W_DIP, SWAP_H_DIP, SWAP_W_DIP,
+    AUTOHIDE_TOP_DIP, COLLAPSED_H_DIP, COLLAPSED_IDLE_W_DIP, COLLAPSED_LYRICS_W_DIP,
+    COLLAPSED_POMO_W_DIP, COLLAPSED_TOP_DIP, EXPANDED_H_DIP, EXPANDED_TOP_DIP, EXPANDED_W_DIP,
+    HAIRLINE_H_DIP, HAIRLINE_TOP_DIP, HAIRLINE_W_DIP, HOVER_LEAVE_DEBOUNCE_MS,
+    HOVER_PEEK_WIN_W_DIP, HOVER_PEEK_W_DIP, SWAP_H_DIP, SWAP_W_DIP,
 };
+use crate::render::dwrite::FONT_PRESETS;
 use crate::render::eyes::{
     oled_idle_target, should_arm_oled_idle, CollapsedVisualState, EyeController, EyeTimerOps,
     IdleStyle, EYE_BLINK_DELAY_MS, EYE_SLEEP_DELAY_MS,
@@ -36,6 +39,7 @@ use crate::render::views::ai_translate::AiAction;
 use crate::render::views::currency::CurrencyAction;
 use crate::render::views::gaming_hud::{GAMING_HUD_H_DIP, GAMING_HUD_TOP_DIP, GAMING_HUD_W_DIP};
 use crate::render::views::hardware::HardwareAction;
+use crate::render::views::notes::NotesAction;
 use crate::render::views::pomodoro::PomodoroAction;
 use crate::render::views::quick_controls::QuickAction;
 use crate::render::views::DipRect;
@@ -50,9 +54,10 @@ use crate::win32::fullscreen::{
 };
 use crate::win32::hotkey::{HotkeyAction, HotkeyManager};
 use crate::win32::tray::{
-    TrayIcon, TrayMenuState, IDM_EXIT, IDM_IDLE_AUTOHIDE, IDM_IDLE_COMPACT, IDM_IDLE_HAIRLINE,
-    IDM_OPEN_NOTIFY_SETTINGS, IDM_TOGGLE_AUTOSTART, IDM_TOGGLE_EXPAND, IDM_TOGGLE_GAMING,
-    IDM_TOGGLE_GAMING_POS, IDM_TOGGLE_HIDE_FULLSCREEN, IDM_TOGGLE_SLEEP,
+    TrayIcon, TrayMenuState, IDM_CHECK_UPDATES, IDM_EXIT, IDM_FONT_PRESET_BASE, IDM_IDLE_AUTOHIDE,
+    IDM_IDLE_COMPACT, IDM_IDLE_HAIRLINE, IDM_OPEN_NOTIFY_SETTINGS, IDM_OPEN_UPDATE,
+    IDM_TOGGLE_AUTOSTART, IDM_TOGGLE_EXPAND, IDM_TOGGLE_GAMING, IDM_TOGGLE_GAMING_POS,
+    IDM_TOGGLE_HIDE_FULLSCREEN, IDM_TOGGLE_LYRICS, IDM_TOGGLE_SLEEP,
 };
 use crate::win32::window::{
     animations_enabled, assert_topmost, capture_mouse, compute_gaming_hud_rect,
@@ -60,13 +65,16 @@ use crate::win32::window::{
     open_external_url, open_settings_uri, release_mouse, set_click_through, set_no_activate,
     IDT_ALERT_AUTOCOLLAPSE, IDT_ANIMATION, IDT_BRIGHTNESS_DEBOUNCE, IDT_EYE_BLINK_DELAY,
     IDT_EYE_SLEEP, IDT_GAMING_NOTIF_REVERT, IDT_HOVER_LEAVE, IDT_HW_POLL, IDT_IDLE_STYLE,
-    IDT_POMODORO_UI, IDT_POMODORO_WAKE, WM_APP_EDIT_CHANGED, WM_APP_EDIT_ESCAPE,
-    WM_APP_EDIT_FOCUS_LOST, WM_APP_EDIT_SUBMIT, WM_APP_FULLSCREEN_CHECK, WM_APP_TRAY,
-    WM_APP_WORKER_EVENT,
+    IDT_LYRICS_DEBOUNCE, IDT_LYRICS_TICK, IDT_NOTES_AUTOSAVE, IDT_POMODORO_UI, IDT_POMODORO_WAKE,
+    WM_APP_EDIT_CHANGED, WM_APP_EDIT_ESCAPE, WM_APP_EDIT_FOCUS_LOST, WM_APP_EDIT_SUBMIT,
+    WM_APP_FULLSCREEN_CHECK, WM_APP_TRAY, WM_APP_WORKER_EVENT,
 };
 use crate::win32::RobiError;
 
 const BRIGHTNESS_DEBOUNCE_MS: u32 = 65;
+const NOTES_AUTOSAVE_DEBOUNCE_MS: u32 = 800;
+const LYRICS_DEBOUNCE_MS: u32 = 500;
+const LYRICS_TICK_MS: u32 = 250;
 const ALERT_AUTOCOLLAPSE_MS: u32 = 8_000;
 const GAMING_NOTIF_REVERT_MS: u32 = 3_500;
 const USER_TIMER_MAX_MS: u64 = 0x7FFF_FFFF;
@@ -105,11 +113,11 @@ impl App {
         let layout = monitor_bounds_for_window(hwnd);
         let hotkeys = HotkeyManager::register_defaults(hwnd);
         let state = AppState::new(layout, hotkeys.conflicts());
-        let renderer = Renderer::new(hwnd, layout.dpi_scale)?;
+        let renderer = Renderer::new(hwnd, layout.dpi_scale, &state.config.general.font_family)?;
         let tooltip = build_tooltip(&state);
         let tray = TrayIcon::new(hwnd, &tooltip)?;
         let fullscreen_hook = FullscreenHook::install(hwnd);
-        let edit_popup = EditPopup::new(hwnd, layout.dpi_scale)?;
+        let edit_popup = EditPopup::new(hwnd, layout.dpi_scale, renderer.resolved_font())?;
         let taskbar_created_msg = TrayIcon::taskbar_created_message();
 
         let mut app = Self {
@@ -136,6 +144,14 @@ impl App {
         app.sync_fullscreen();
         if app.state.mode == AppMode::Collapsed {
             app.arm_collapsed_idle_timers(Instant::now());
+        }
+        if app.state.mode != AppMode::Disabled && !std::env::args().any(|a| a == "--sleep") {
+            if app.state.config.lyrics.enabled {
+                app.start_lyrics_smtc();
+            }
+            if updater::should_auto_check(&app.state.config.updates, now_unix_secs()) {
+                app.start_update_check(false);
+            }
         }
         Ok(app)
     }
@@ -185,6 +201,9 @@ impl App {
                 let dirty = self.state.set_hover(HoverTarget::None);
                 if was_collapsed_hover && self.state.mode == AppMode::Collapsed {
                     self.arm_collapsed_idle_timers(Instant::now());
+                    if dirty && self.is_collapsed_lyrics_active() {
+                        self.paint_now();
+                    }
                 } else if dirty {
                     self.paint_now();
                 }
@@ -203,6 +222,22 @@ impl App {
                     let next = (self.state.ai.scroll_y_dip + step).clamp(0.0, max_scroll);
                     if (next - self.state.ai.scroll_y_dip).abs() > 0.1 {
                         self.state.ai.scroll_y_dip = next;
+                        self.paint_now();
+                    }
+                } else if self.state.mode == AppMode::Expanded
+                    && self.state.active_tab == Tab::Notes
+                    && self.state.notes.show_summary_pane()
+                {
+                    let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as f32;
+                    let step = -(delta / 120.0) * 24.0;
+                    let text_h = ((self.state.notes.active_note().summary.len() / 46 + 5) as f32
+                        * 16.0)
+                        .max(55.0);
+                    let max_scroll = (text_h - 55.0).max(0.0);
+                    let next =
+                        (self.state.notes.summary_scroll_y_dip + step).clamp(0.0, max_scroll);
+                    if (next - self.state.notes.summary_scroll_y_dip).abs() > 0.1 {
+                        self.state.notes.summary_scroll_y_dip = next;
                         self.paint_now();
                     }
                 }
@@ -299,6 +334,14 @@ impl App {
                     let txt = self.edit_popup.text();
                     self.state.currency.set_amount_text(&txt);
                     self.paint_now();
+                } else if self.state.active_tab == Tab::Notes
+                    && self.edit_popup.current_mode() == Some(EditMode::NoteBody)
+                {
+                    let txt = self.edit_popup.text();
+                    if self.state.notes.on_body_edited(&txt, now_unix_secs()) {
+                        self.arm_notes_autosave();
+                        self.paint_now();
+                    }
                 }
                 LRESULT(0)
             }
@@ -311,6 +354,9 @@ impl App {
             WM_POWERBROADCAST => {
                 let ev = wparam.0 as u32;
                 if ev == PBT_APMSUSPEND {
+                    self.kill_timer(IDT_LYRICS_TICK);
+                    self.kill_timer(IDT_LYRICS_DEBOUNCE);
+                    self.state.lyrics.stop_smtc();
                     if self.state.mode == AppMode::GamingHud {
                         self.kill_timer(IDT_GAMING_NOTIF_REVERT);
                         self.stop_hardware_poll();
@@ -389,11 +435,126 @@ impl App {
                         {
                             repaint = true;
                         }
-                    } else if self.state.ai.apply_event(event)
-                        && self.state.mode == AppMode::Expanded
-                        && self.state.active_tab == Tab::Ask
+                    } else if self.state.ai.apply_event(event.clone()) {
+                        if self.state.mode == AppMode::Expanded && self.state.active_tab == Tab::Ask
+                        {
+                            repaint = true;
+                        }
+                    } else if self.state.notes.apply_event(
+                        event.clone(),
+                        &self.state.storage_dir,
+                        now_unix_secs(),
+                    ) {
+                        if self.state.mode == AppMode::Expanded
+                            && self.state.active_tab == Tab::Notes
+                        {
+                            self.sync_edit_popup(false);
+                            repaint = true;
+                        }
+                    } else if let WorkerEvent::MediaUpdate {
+                        generation,
+                        snapshot,
+                    } = event
                     {
-                        repaint = true;
+                        let was_active = self.is_collapsed_lyrics_active();
+                        let effect = self.state.lyrics.apply_media_update(
+                            generation,
+                            snapshot,
+                            now,
+                            now_unix_ms(),
+                        );
+                        if effect.needs_debounce {
+                            self.arm_lyrics_debounce();
+                        }
+                        if was_active != self.is_collapsed_lyrics_active() {
+                            self.sync_lyrics_collapsed_window();
+                        } else if effect.needs_repaint && self.state.mode == AppMode::Collapsed {
+                            repaint = true;
+                        }
+                        self.sync_lyrics_timer();
+                    } else if let WorkerEvent::LyricsFetched {
+                        generation,
+                        track_key,
+                        result,
+                    } = event
+                    {
+                        if self.state.lyrics.apply_lyrics_fetched(
+                            generation,
+                            track_key,
+                            result,
+                            &self.state.storage_dir,
+                            now,
+                        ) {
+                            self.sync_lyrics_timer();
+                            if self.state.mode == AppMode::Collapsed {
+                                repaint = true;
+                            }
+                        }
+                    } else if let Some((manual, outcome)) = self.state.updater.apply_event(event) {
+                        match outcome {
+                            UpdateCheckOutcome::Available(info) => {
+                                if manual
+                                    && self.state.config.updates.dismissed_version == info.tag_name
+                                {
+                                    self.state.config.updates.dismissed_version.clear();
+                                }
+                                self.state.config.updates.last_checked_unix = now_unix_secs();
+                                let _ = config::save(&self.state.storage_dir, &self.state.config);
+                                if manual {
+                                    self.tray.show_balloon(
+                                        "Robi Updates",
+                                        &format!("Update {} is available.", info.tag_name),
+                                    );
+                                }
+                                if self.state.mode == AppMode::Expanded {
+                                    repaint = true;
+                                }
+                            }
+                            UpdateCheckOutcome::UpToDate => {
+                                self.state.config.updates.last_checked_unix = now_unix_secs();
+                                let _ = config::save(&self.state.storage_dir, &self.state.config);
+                                if manual {
+                                    self.tray.show_balloon(
+                                        "Robi Updates",
+                                        &format!(
+                                            "Robi v{} is up to date.",
+                                            updater::CURRENT_VERSION
+                                        ),
+                                    );
+                                }
+                                if self.state.mode == AppMode::Expanded {
+                                    repaint = true;
+                                }
+                            }
+                            UpdateCheckOutcome::NotFound => {
+                                self.state.config.updates.last_checked_unix = now_unix_secs();
+                                let _ = config::save(&self.state.storage_dir, &self.state.config);
+                                if manual {
+                                    self.tray.show_balloon(
+                                        "Robi Updates",
+                                        "No published releases found.",
+                                    );
+                                }
+                            }
+                            UpdateCheckOutcome::RateLimited => {
+                                self.state.config.updates.last_checked_unix = now_unix_secs();
+                                let _ = config::save(&self.state.storage_dir, &self.state.config);
+                                if manual {
+                                    self.tray.show_balloon(
+                                        "Robi Updates",
+                                        "Update check rate-limited. Try again later.",
+                                    );
+                                }
+                            }
+                            UpdateCheckOutcome::OfflineOrError => {
+                                if manual {
+                                    self.tray.show_balloon(
+                                        "Robi Updates",
+                                        "Unable to check for updates (offline).",
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
                 if repaint {
@@ -453,6 +614,7 @@ impl App {
                 LRESULT(0)
             }
             WM_DESTROY => {
+                self.flush_notes_now();
                 self.edit_popup.hide();
                 self.kill_all_timers();
                 set_click_through(self.hwnd, false);
@@ -462,6 +624,9 @@ impl App {
                 self.state.gaming.stop_notifications();
                 self.state.currency.cancel_inflight();
                 self.state.ai.cancel_inflight();
+                self.state.notes.cancel_inflight();
+                self.state.lyrics.stop_smtc();
+                self.state.updater.cancel_inflight();
                 // SAFETY: Posts WM_QUIT to exit the blocking GetMessageW loop cleanly.
                 unsafe { PostQuitMessage(0) };
                 LRESULT(0)
@@ -552,6 +717,37 @@ impl App {
                     self.paint_now();
                 }
             }
+            IDT_NOTES_AUTOSAVE => {
+                // Strictly one-shot debounced auto-save: kill immediately on fire.
+                self.kill_timer(IDT_NOTES_AUTOSAVE);
+                let _ = self.state.notes.flush_if_dirty(&self.state.storage_dir);
+            }
+            IDT_LYRICS_DEBOUNCE => {
+                self.kill_timer(IDT_LYRICS_DEBOUNCE);
+                let hit_cache = self.state.lyrics.trigger_pending_fetch(
+                    &self.state.storage_dir,
+                    UiNotifier(self.hwnd.0 as isize),
+                    self.worker_queue.clone(),
+                );
+                if hit_cache {
+                    self.sync_lyrics_timer();
+                    if self.state.mode == AppMode::Collapsed {
+                        self.paint_now();
+                    }
+                }
+            }
+            IDT_LYRICS_TICK => {
+                if self.state.mode != AppMode::Collapsed
+                    || !self.is_collapsed_lyrics_active()
+                    || !self.state.lyrics.has_synced_lines()
+                {
+                    self.kill_timer(IDT_LYRICS_TICK);
+                } else if self.state.lyrics.advance_tick(now) {
+                    // Only repaint on actual lyric line crossing; never resize HWND per tick.
+                    self.state.mark_dirty();
+                    self.paint_now();
+                }
+            }
             IDT_IDLE_STYLE => {
                 // Strictly one-shot: kill immediately on first tick.
                 self.kill_timer(IDT_IDLE_STYLE);
@@ -587,6 +783,16 @@ impl App {
 
         let now = Instant::now();
         if self.state.mode == AppMode::Collapsed {
+            // Keep fixed-width 320x28 lyrics pill steady on hover (no hover-peek resize/flicker).
+            if self.is_collapsed_lyrics_active() {
+                if !self.collapsed_hovered {
+                    self.collapsed_hovered = true;
+                    if self.state.set_hover(HoverTarget::CollapsedPill) {
+                        self.paint_now();
+                    }
+                }
+                return;
+            }
             // Direct geometric pill-rect check avoids flicker inside 196 DIP morph margins.
             let inside_live_pill = if self.state.collapsed_visual != CollapsedVisualState::Compact {
                 true
@@ -650,6 +856,9 @@ impl App {
                     HoverTarget::Quick(action) => self.on_quick_action(action),
                     HoverTarget::Currency(action) => self.on_currency_action(action),
                     HoverTarget::Ai(action) => self.on_ai_action(action),
+                    HoverTarget::Notes(action) => self.on_notes_action(action),
+                    HoverTarget::Update(UpdateAction::Open) => self.open_available_update(),
+                    HoverTarget::Update(UpdateAction::Dismiss) => self.dismiss_available_update(),
                     _ => {}
                 }
             }
@@ -672,7 +881,7 @@ impl App {
                 self.state.active_tab.next()
             };
             self.switch_tab(next);
-        } else if (b'1' as u16..=b'5' as u16).contains(&vk) {
+        } else if (b'1' as u16..=b'6' as u16).contains(&vk) {
             if let Some(tab) = Tab::from_digit((vk - b'0' as u16) as u8) {
                 self.switch_tab(tab);
             }
@@ -694,6 +903,9 @@ impl App {
         }
         if prev == Tab::Focus {
             self.kill_timer(IDT_POMODORO_UI);
+        }
+        if prev == Tab::Notes {
+            self.flush_notes_now();
         }
         if next == Tab::Quick {
             let notifier = UiNotifier(self.hwnd.0 as isize);
@@ -857,6 +1069,50 @@ impl App {
         self.paint_now();
     }
 
+    fn on_notes_action(&mut self, action: NotesAction) {
+        match action {
+            NotesAction::SelectNote(id) => {
+                self.kill_timer(IDT_NOTES_AUTOSAVE);
+                if self.state.notes.select_note(id, &self.state.storage_dir) {
+                    let body = self.state.notes.active_note().body.clone();
+                    self.sync_edit_popup(true);
+                    self.edit_popup.set_text(&body);
+                }
+            }
+            NotesAction::FocusEditor => {
+                self.edit_popup.focus_input();
+            }
+            NotesAction::CopyNote => {
+                let text = self.state.notes.active_note().body.clone();
+                if !text.is_empty() && copy_text_to_clipboard(self.hwnd, &text) {
+                    self.state.notes.set_status(StatusTone::Success, "Copied.");
+                }
+            }
+            NotesAction::Summarize => {
+                self.flush_notes_now();
+                self.state.notes.summarize(
+                    &mut self.state.ai,
+                    Instant::now(),
+                    UiNotifier(self.hwnd.0 as isize),
+                    self.worker_queue.clone(),
+                );
+            }
+            NotesAction::ToggleSummary => {
+                self.state.notes.toggle_summary();
+                self.sync_edit_popup(false);
+            }
+            NotesAction::CopySummary => {
+                let text = self.state.notes.active_note().summary.clone();
+                if !text.is_empty() && copy_text_to_clipboard(self.hwnd, &text) {
+                    self.state
+                        .notes
+                        .set_status(StatusTone::Success, "Summary copied.");
+                }
+            }
+        }
+        self.paint_now();
+    }
+
     fn on_edit_submit(&mut self) {
         match self.state.active_tab {
             Tab::Fx => {
@@ -933,12 +1189,26 @@ impl App {
                     Some("")
                 } else if self.edit_popup.current_mode() == Some(EditMode::CurrencyAmount)
                     || self.edit_popup.current_mode() == Some(EditMode::ApiKeyMasked)
+                    || self.edit_popup.current_mode() == Some(EditMode::NoteBody)
                 {
                     Some(self.state.ai.prompt_text.as_str())
                 } else {
                     None
                 };
                 (well, em, text)
+            }
+            Tab::Notes => {
+                let well = self
+                    .renderer
+                    .hit_zones()
+                    .notes
+                    .editor_well(&self.state.notes);
+                let text = if self.edit_popup.current_mode() != Some(EditMode::NoteBody) {
+                    Some(self.state.notes.active_note().body.as_str())
+                } else {
+                    None
+                };
+                (well, EditMode::NoteBody, text)
             }
             _ => {
                 self.edit_popup.hide();
@@ -1098,6 +1368,10 @@ impl App {
                 .gaming
                 .start_notifications(UiNotifier(self.hwnd.0 as isize), self.worker_queue.clone());
         }
+        if self.state.mode != AppMode::Disabled && self.state.config.lyrics.enabled {
+            self.start_lyrics_smtc();
+        }
+        self.sync_lyrics_timer();
         self.reassert_topmost_if_visible();
     }
 
@@ -1205,7 +1479,11 @@ impl App {
                 let _ = open_settings_uri("ms-settings:privacy-notifications");
             }
             IDM_TOGGLE_AUTOSTART => self.toggle_autostart(),
+            IDM_TOGGLE_LYRICS => self.toggle_lyrics(),
+            IDM_CHECK_UPDATES => self.start_update_check(true),
+            IDM_OPEN_UPDATE => self.open_available_update(),
             IDM_EXIT => {
+                self.flush_notes_now();
                 self.edit_popup.hide();
                 self.kill_all_timers();
                 set_click_through(self.hwnd, false);
@@ -1215,8 +1493,17 @@ impl App {
                 self.state.gaming.stop_notifications();
                 self.state.currency.cancel_inflight();
                 self.state.ai.cancel_inflight();
+                self.state.notes.cancel_inflight();
+                self.state.lyrics.stop_smtc();
+                self.state.updater.cancel_inflight();
                 // SAFETY: Destroys our main HWND on the UI thread, triggering WM_DESTROY.
                 let _ = unsafe { DestroyWindow(self.hwnd) };
+            }
+            id if id >= IDM_FONT_PRESET_BASE
+                && ((id - IDM_FONT_PRESET_BASE) as usize) < FONT_PRESETS.len() =>
+            {
+                let preset = FONT_PRESETS[(id - IDM_FONT_PRESET_BASE) as usize];
+                self.set_font_family(preset);
             }
             _ => {}
         }
@@ -1231,11 +1518,54 @@ impl App {
             gaming_enabled: self.state.mode == AppMode::GamingHud,
             gaming_top_right: self.state.gaming.hud_position == HudPosition::TopRight,
             gaming_notify_denied: self.state.gaming.notify_denied,
+            lyrics_enabled: self.state.config.lyrics.enabled,
             autostart_enabled: self.state.autostart_enabled,
+            active_font: &self.state.config.general.font_family,
+            available_update_tag: self
+                .state
+                .updater
+                .visible_update(&self.state.config.updates.dismissed_version)
+                .map(|r| r.tag_name.as_str()),
         });
         if cmd != 0 {
             self.handle_menu_command(cmd);
         }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        self.state.updater.start_check(
+            manual,
+            UiNotifier(self.hwnd.0 as isize),
+            self.worker_queue.clone(),
+        );
+    }
+
+    fn open_available_update(&self) {
+        if let Some(rel) = self
+            .state
+            .updater
+            .visible_update(&self.state.config.updates.dismissed_version)
+        {
+            if updater::is_valid_release_url(&rel.html_url) {
+                let _ = open_external_url(&rel.html_url);
+            }
+        }
+    }
+
+    fn dismiss_available_update(&mut self) {
+        let Some(tag) = self
+            .state
+            .updater
+            .visible_update(&self.state.config.updates.dismissed_version)
+            .map(|r| r.tag_name.clone())
+        else {
+            return;
+        };
+        self.state.config.updates.dismissed_version = tag;
+        let _ = config::save(&self.state.storage_dir, &self.state.config);
+        self.state.hover = HoverTarget::None;
+        self.state.mark_dirty();
+        self.paint_now();
     }
 
     fn toggle_gaming_mode(&mut self) {
@@ -1286,8 +1616,96 @@ impl App {
         }
     }
 
+    fn set_font_family(&mut self, font_family: &str) {
+        self.state.config.general.font_family = font_family.to_string();
+        let _ = config::save(&self.state.storage_dir, &self.state.config);
+        if self.renderer.set_font_family(font_family).is_ok() {
+            self.edit_popup
+                .set_font(self.state.layout.dpi_scale, self.renderer.resolved_font());
+            self.state.mark_dirty();
+            self.paint_now();
+        }
+    }
+
+    fn toggle_lyrics(&mut self) {
+        let next = !self.state.config.lyrics.enabled;
+        self.state.config.lyrics.enabled = next;
+        let _ = config::save(&self.state.storage_dir, &self.state.config);
+        if next {
+            if self.state.mode != AppMode::Disabled {
+                self.start_lyrics_smtc();
+            }
+        } else {
+            self.kill_timer(IDT_LYRICS_DEBOUNCE);
+            self.kill_timer(IDT_LYRICS_TICK);
+            self.state.lyrics.stop_smtc();
+        }
+        self.sync_lyrics_collapsed_window();
+        self.sync_lyrics_timer();
+    }
+
+    fn start_lyrics_smtc(&mut self) {
+        self.state
+            .lyrics
+            .start_smtc(UiNotifier(self.hwnd.0 as isize), self.worker_queue.clone());
+    }
+
+    fn is_collapsed_lyrics_active(&self) -> bool {
+        self.state.config.lyrics.enabled && self.state.lyrics.is_playing()
+    }
+
+    fn sync_lyrics_timer(&self) {
+        if self.state.mode == AppMode::Collapsed
+            && self.is_collapsed_lyrics_active()
+            && self.state.lyrics.has_synced_lines()
+        {
+            // SAFETY: Lightweight 250ms tick active strictly while Collapsed + Playing + synced lines loaded.
+            unsafe { SetTimer(Some(self.hwnd), IDT_LYRICS_TICK, LYRICS_TICK_MS, None) };
+        } else {
+            self.kill_timer(IDT_LYRICS_TICK);
+        }
+    }
+
+    /// Resizes collapsed pill strictly on Playing <-> Paused/Stopped/Toggle transitions (zero per-line resize).
+    fn sync_lyrics_collapsed_window(&mut self) {
+        if self.state.mode != AppMode::Collapsed {
+            return;
+        }
+        let now = Instant::now();
+        let active = self.is_collapsed_lyrics_active();
+        if active {
+            self.kill_timer(IDT_IDLE_STYLE);
+            self.kill_timer(IDT_HOVER_LEAVE);
+            self.anim = None;
+            self.peek_state = CollapsedPeekState::Idle;
+            self.state.collapsed_visual = CollapsedVisualState::Compact;
+        }
+        let target_w = self.idle_collapsed_w(now);
+        if (self.current_win_w_dip - target_w).abs() > 0.5 {
+            set_no_activate(self.hwnd, true);
+            self.set_pill_window(
+                target_w,
+                COLLAPSED_H_DIP,
+                COLLAPSED_TOP_DIP,
+                self.state.pixel_shift_px,
+                false,
+            );
+        }
+        self.paint_frame(self.idle_collapsed_frame(now), now);
+        if !active {
+            self.arm_collapsed_idle_timers(now);
+        }
+    }
+
     fn arm_collapsed_idle_timers(&mut self, now: Instant) {
         self.kill_timer(IDT_IDLE_STYLE);
+        if self.is_collapsed_lyrics_active() {
+            let ops = self
+                .eyes
+                .on_collapsed_idle(IdleStyle::Compact, PomodoroEyeCue::None, false);
+            self.apply_eye_ops(ops);
+            return;
+        }
         let cue = self.state.pomodoro.eye_cue(now);
         self.last_eye_cue = cue;
         if should_arm_oled_idle(self.state.idle_style, self.collapsed_hovered, cue) {
@@ -1305,6 +1723,9 @@ impl App {
     }
 
     fn idle_collapsed_w(&self, now: Instant) -> f32 {
+        if self.is_collapsed_lyrics_active() {
+            return COLLAPSED_LYRICS_W_DIP;
+        }
         if self.state.config.general.show_pomodoro_minutes_collapsed
             && self.state.pomodoro.is_running()
         {
@@ -1316,6 +1737,9 @@ impl App {
     }
 
     fn idle_collapsed_frame(&self, now: Instant) -> AnimFrame {
+        if self.is_collapsed_lyrics_active() {
+            return AnimFrame::lyrics_collapsed();
+        }
         let show_pomo = self.state.config.general.show_pomodoro_minutes_collapsed
             && self.state.pomodoro.is_running();
         let _ = now;
@@ -1458,6 +1882,7 @@ impl App {
         self.peek_state = CollapsedPeekState::Idle;
         self.kill_timer(IDT_IDLE_STYLE);
         self.kill_timer(IDT_HOVER_LEAVE);
+        self.kill_timer(IDT_LYRICS_TICK);
         self.edit_popup.hide();
         let eye_ops = self.eyes.cancel_all();
         self.apply_eye_ops(eye_ops);
@@ -1555,6 +1980,7 @@ impl App {
     }
 
     fn collapse(&mut self) {
+        self.flush_notes_now();
         self.focus_edit_on_settle = false;
         self.edit_popup.hide();
         self.state.hover = HoverTarget::None;
@@ -1616,10 +2042,12 @@ impl App {
 
         self.sync_pomodoro_timers(now);
         self.arm_collapsed_idle_timers(now);
+        self.sync_lyrics_timer();
         self.stop_anim_timer_if_idle();
     }
 
     fn enter_disabled(&mut self) {
+        self.flush_notes_now();
         self.focus_edit_on_settle = false;
         self.edit_popup.hide();
         self.kill_all_timers();
@@ -1638,6 +2066,9 @@ impl App {
         self.state.quick.close_tab();
         self.state.currency.cancel_inflight();
         self.state.ai.cancel_inflight();
+        self.state.notes.cancel_inflight();
+        self.state.lyrics.stop_smtc();
+        self.state.updater.cancel_inflight();
         self.state.mode = AppMode::Disabled;
         self.state.hover = HoverTarget::None;
         set_no_activate(self.hwnd, true);
@@ -1666,8 +2097,12 @@ impl App {
         self.tray.update_tooltip(&build_tooltip(&self.state));
         self.sync_fullscreen();
         if self.state.mode == AppMode::Collapsed {
+            if self.state.config.lyrics.enabled {
+                self.start_lyrics_smtc();
+            }
             self.sync_pomodoro_timers(now);
             self.arm_collapsed_idle_timers(now);
+            self.sync_lyrics_timer();
         }
     }
 
@@ -1684,6 +2119,7 @@ impl App {
     }
 
     fn enter_gaming_hud(&mut self) {
+        self.flush_notes_now();
         self.focus_edit_on_settle = false;
         self.edit_popup.hide();
         for id in [
@@ -1696,6 +2132,7 @@ impl App {
             IDT_HOVER_LEAVE,
             IDT_IDLE_STYLE,
             IDT_GAMING_NOTIF_REVERT,
+            IDT_LYRICS_TICK,
         ] {
             self.kill_timer(id);
         }
@@ -1781,6 +2218,7 @@ impl App {
         self.reassert_topmost_if_visible();
         self.sync_pomodoro_timers(now);
         self.arm_collapsed_idle_timers(now);
+        self.sync_lyrics_timer();
         self.tray.update_tooltip(&build_tooltip(&self.state));
     }
 
@@ -1795,11 +2233,13 @@ impl App {
         }
         let fs = self.state.config.general.hide_in_fullscreen && is_fullscreen_active(self.hwnd);
         if fs && self.state.mode != AppMode::FullscreenHidden {
+            self.flush_notes_now();
             self.edit_popup.hide();
             self.kill_timer(IDT_POMODORO_UI);
             self.kill_timer(IDT_BRIGHTNESS_DEBOUNCE);
             self.kill_timer(IDT_ALERT_AUTOCOLLAPSE);
             self.kill_timer(IDT_HOVER_LEAVE);
+            self.kill_timer(IDT_LYRICS_TICK);
             let eye_ops = self.eyes.cancel_all();
             self.apply_eye_ops(eye_ops);
             self.anim = None;
@@ -1836,6 +2276,7 @@ impl App {
             let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
             self.reassert_topmost_if_visible();
             self.arm_collapsed_idle_timers(now);
+            self.sync_lyrics_timer();
             self.tray.update_tooltip(&build_tooltip(&self.state));
         } else if !fs {
             self.reassert_topmost_if_visible();
@@ -1978,6 +2419,35 @@ impl App {
         };
     }
 
+    fn arm_notes_autosave(&self) {
+        // SAFETY: Resets one-shot 800ms debounce timer on each note edit.
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                IDT_NOTES_AUTOSAVE,
+                NOTES_AUTOSAVE_DEBOUNCE_MS,
+                None,
+            )
+        };
+    }
+
+    fn arm_lyrics_debounce(&self) {
+        // SAFETY: Resets one-shot 500ms debounce timer on track change.
+        unsafe {
+            SetTimer(
+                Some(self.hwnd),
+                IDT_LYRICS_DEBOUNCE,
+                LYRICS_DEBOUNCE_MS,
+                None,
+            )
+        };
+    }
+
+    fn flush_notes_now(&mut self) {
+        self.kill_timer(IDT_NOTES_AUTOSAVE);
+        let _ = self.state.notes.flush_if_dirty(&self.state.storage_dir);
+    }
+
     fn kill_timer(&self, id: usize) {
         // SAFETY: Harmlessly clears timer even if not currently active.
         let _ = unsafe { KillTimer(Some(self.hwnd), id) };
@@ -1996,6 +2466,9 @@ impl App {
             IDT_IDLE_STYLE,
             IDT_HOVER_LEAVE,
             IDT_GAMING_NOTIF_REVERT,
+            IDT_NOTES_AUTOSAVE,
+            IDT_LYRICS_DEBOUNCE,
+            IDT_LYRICS_TICK,
         ] {
             self.kill_timer(id);
         }

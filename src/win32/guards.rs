@@ -100,6 +100,11 @@ impl OwnedHmenu {
     pub fn raw(&self) -> HMENU {
         self.0
     }
+
+    /// Disarms DestroyMenu after transferring ownership to a parent menu via MF_POPUP.
+    pub fn disarm(&mut self) {
+        self.0 = HMENU::default();
+    }
 }
 
 impl Drop for OwnedHmenu {

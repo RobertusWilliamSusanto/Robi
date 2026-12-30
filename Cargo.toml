@@ -1,6 +1,6 @@
 [package]
 name = "robi"
-version = "0.3.1"
+version = "0.4.0"
 edition = "2021"
 license = "MIT"
 
@@ -16,6 +16,7 @@ windows = { version = "0.101", features = [
     "Devices_Radios",
     "Foundation_Collections",
     "Foundation_Numerics",
+    "Media_Control",
     "Win32_Devices_Bluetooth",
     "Win32_Devices_Display",
     "Win32_Foundation",

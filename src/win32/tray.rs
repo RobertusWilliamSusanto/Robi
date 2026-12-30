@@ -12,14 +12,17 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconIndirect, CreatePopupMenu, GetCursorPos, RegisterWindowMessageW,
-    SetForegroundWindow, TrackPopupMenu, ICONINFO, MF_CHECKED, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    SetForegroundWindow, TrackPopupMenu, ICONINFO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR,
+    MF_STRING, MF_UNCHECKED, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_NONOTIFY, TPM_RETURNCMD,
+    TPM_RIGHTBUTTON,
 };
 
 use super::guards::{OwnedHbitmap, OwnedHicon, OwnedHmenu};
 use super::window::{load_app_icon, small_icon_size_for_dpi, window_dpi, WM_APP_TRAY};
 use super::{wide_null, RobiError};
+use crate::render::dwrite::FONT_PRESETS;
 use crate::render::eyes::IdleStyle;
+use crate::storage::config::DEFAULT_FONT_FAMILY;
 
 pub const IDM_TOGGLE_EXPAND: u32 = 1001;
 pub const IDM_TOGGLE_SLEEP: u32 = 1002;
@@ -32,6 +35,11 @@ pub const IDM_TOGGLE_HIDE_FULLSCREEN: u32 = 1008;
 pub const IDM_TOGGLE_GAMING: u32 = 1009;
 pub const IDM_TOGGLE_GAMING_POS: u32 = 1010;
 pub const IDM_OPEN_NOTIFY_SETTINGS: u32 = 1011;
+pub const IDM_CHECK_UPDATES: u32 = 1012;
+pub const IDM_OPEN_UPDATE: u32 = 1013;
+pub const IDM_TOGGLE_LYRICS: u32 = 1014;
+pub const IDM_FONT_PRESET_BASE: u32 = 1020;
+pub const IDM_FONT_CUSTOM_INFO: u32 = 1029;
 
 const TRAY_ICON_ID: u32 = 1;
 
@@ -42,7 +50,7 @@ pub struct TrayIcon {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub struct TrayMenuState {
+pub struct TrayMenuState<'a> {
     pub is_disabled: bool,
     pub is_expanded: bool,
     pub idle_style: IdleStyle,
@@ -50,7 +58,10 @@ pub struct TrayMenuState {
     pub gaming_enabled: bool,
     pub gaming_top_right: bool,
     pub gaming_notify_denied: bool,
+    pub lyrics_enabled: bool,
     pub autostart_enabled: bool,
+    pub active_font: &'a str,
+    pub available_update_tag: Option<&'a str>,
 }
 
 impl TrayIcon {
@@ -116,7 +127,7 @@ impl TrayIcon {
         unsafe { RegisterWindowMessageW(PCWSTR(name.as_ptr())) }
     }
 
-    pub fn show_context_menu(&self, st: TrayMenuState) -> u32 {
+    pub fn show_context_menu(&self, st: TrayMenuState<'_>) -> u32 {
         // SAFETY: Creating an unattached popup menu has no preconditions.
         let menu_raw = match unsafe { CreatePopupMenu() } {
             Ok(m) => m,
@@ -133,7 +144,13 @@ impl TrayIcon {
         let gaming_label = wide_null("Gaming Mode (Ctrl+Alt+G)");
         let gaming_pos_label = wide_null("Gaming HUD: Top-Right");
         let notify_settings_label = wide_null("Notification Peek: Open Privacy Settings");
+        let lyrics_label = wide_null("Synced Lyrics");
+        let font_label = wide_null("Font");
         let autostart_label = wide_null("Start with Windows");
+        let update_open_label = st
+            .available_update_tag
+            .map(|tag| wide_null(&format!("Update {tag} available (Open)")));
+        let check_updates_label = wide_null("Check for Updates");
         let exit_label = wide_null("Exit Robi");
 
         let chk = |cond: bool| MF_STRING | if cond { MF_CHECKED } else { MF_UNCHECKED };
@@ -200,9 +217,77 @@ impl TrayIcon {
             }
             let _ = AppendMenuW(
                 menu.raw(),
+                chk(st.lyrics_enabled),
+                IDM_TOGGLE_LYRICS as usize,
+                PCWSTR(lyrics_label.as_ptr()),
+            );
+            let _ = AppendMenuW(
+                menu.raw(),
                 chk(st.autostart_enabled),
                 IDM_TOGGLE_AUTOSTART as usize,
                 PCWSTR(autostart_label.as_ptr()),
+            );
+            // Build Font submenu; disarm only after AppendMenuW(MF_POPUP) succeeds.
+            if let Ok(font_raw) = CreatePopupMenu() {
+                let mut font_menu = OwnedHmenu::new(font_raw);
+                let trimmed_font = st.active_font.trim();
+                let effective_font = if trimmed_font.is_empty() {
+                    DEFAULT_FONT_FAMILY
+                } else {
+                    trimmed_font
+                };
+                let mut matched_preset = false;
+                let preset_labels: Vec<Vec<u16>> =
+                    FONT_PRESETS.iter().map(|p| wide_null(p)).collect();
+                for (i, (preset, label)) in
+                    FONT_PRESETS.iter().zip(preset_labels.iter()).enumerate()
+                {
+                    let is_active = effective_font.eq_ignore_ascii_case(preset);
+                    if is_active {
+                        matched_preset = true;
+                    }
+                    let _ = AppendMenuW(
+                        font_menu.raw(),
+                        chk(is_active),
+                        (IDM_FONT_PRESET_BASE + i as u32) as usize,
+                        PCWSTR(label.as_ptr()),
+                    );
+                }
+                if !trimmed_font.is_empty() && !matched_preset {
+                    let custom_lbl = wide_null(&format!("{trimmed_font} (custom)"));
+                    let _ = AppendMenuW(font_menu.raw(), MF_SEPARATOR, 0, None);
+                    let _ = AppendMenuW(
+                        font_menu.raw(),
+                        MF_STRING | MF_CHECKED | MF_GRAYED,
+                        IDM_FONT_CUSTOM_INFO as usize,
+                        PCWSTR(custom_lbl.as_ptr()),
+                    );
+                }
+                if AppendMenuW(
+                    menu.raw(),
+                    MF_POPUP,
+                    font_menu.raw().0 as usize,
+                    PCWSTR(font_label.as_ptr()),
+                )
+                .is_ok()
+                {
+                    font_menu.disarm();
+                }
+            }
+            let _ = AppendMenuW(menu.raw(), MF_SEPARATOR, 0, None);
+            if let Some(ref open_lbl) = update_open_label {
+                let _ = AppendMenuW(
+                    menu.raw(),
+                    MF_STRING,
+                    IDM_OPEN_UPDATE as usize,
+                    PCWSTR(open_lbl.as_ptr()),
+                );
+            }
+            let _ = AppendMenuW(
+                menu.raw(),
+                MF_STRING,
+                IDM_CHECK_UPDATES as usize,
+                PCWSTR(check_updates_label.as_ptr()),
             );
             let _ = AppendMenuW(menu.raw(), MF_SEPARATOR, 0, None);
             let _ = AppendMenuW(

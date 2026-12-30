@@ -5,12 +5,16 @@ use crate::modules::brightness::BrightnessState;
 use crate::modules::currency::CurrencyState;
 use crate::modules::gaming::GamingState;
 use crate::modules::hardware::HardwareState;
+use crate::modules::lyrics::LyricsState;
+use crate::modules::notes::NotesState;
 use crate::modules::pomodoro::PomodoroState;
 use crate::modules::quick_controls::QuickControlsState;
+use crate::modules::updater::{UpdateAction, UpdaterState};
 use crate::render::eyes::{CollapsedVisualState, IdleStyle, PixelShift};
 use crate::render::views::ai_translate::AiAction;
 use crate::render::views::currency::CurrencyAction;
 use crate::render::views::hardware::HardwareAction;
+use crate::render::views::notes::NotesAction;
 use crate::render::views::pomodoro::PomodoroAction;
 use crate::render::views::quick_controls::QuickAction;
 use crate::storage::config::{self, AppConfig};
@@ -36,10 +40,18 @@ pub enum Tab {
     Quick = 2,
     Fx = 3,
     Ask = 4,
+    Notes = 5,
 }
 
 impl Tab {
-    pub const ALL: [Tab; 5] = [Tab::Focus, Tab::Hardware, Tab::Quick, Tab::Fx, Tab::Ask];
+    pub const ALL: [Tab; 6] = [
+        Tab::Focus,
+        Tab::Hardware,
+        Tab::Quick,
+        Tab::Fx,
+        Tab::Ask,
+        Tab::Notes,
+    ];
 
     pub fn from_digit(d: u8) -> Option<Self> {
         match d {
@@ -48,6 +60,7 @@ impl Tab {
             3 => Some(Self::Quick),
             4 => Some(Self::Fx),
             5 => Some(Self::Ask),
+            6 => Some(Self::Notes),
             _ => None,
         }
     }
@@ -59,6 +72,7 @@ impl Tab {
             Self::Quick => "Quick",
             Self::Fx => "FX",
             Self::Ask => "Ask",
+            Self::Notes => "Notes",
         }
     }
 
@@ -83,6 +97,8 @@ pub enum HoverTarget {
     Quick(QuickAction),
     Currency(CurrencyAction),
     Ai(AiAction),
+    Notes(NotesAction),
+    Update(UpdateAction),
 }
 
 pub struct AppState {
@@ -106,6 +122,9 @@ pub struct AppState {
     pub quick: QuickControlsState,
     pub currency: CurrencyState,
     pub ai: AiTranslateState,
+    pub notes: NotesState,
+    pub updater: UpdaterState,
+    pub lyrics: LyricsState,
 }
 
 impl AppState {
@@ -115,6 +134,7 @@ impl AppState {
         let idle_style = IdleStyle::from_config_str(&cfg.general.idle_style);
         let currency = CurrencyState::from_config(&cfg.currency);
         let ai = AiTranslateState::from_config(&cfg.ai);
+        let notes = NotesState::load_from_dir(&storage_dir);
         let gaming = GamingState::from_config(&cfg.gaming);
         Self {
             mode: AppMode::Collapsed,
@@ -137,6 +157,9 @@ impl AppState {
             quick: QuickControlsState::default(),
             currency,
             ai,
+            notes,
+            updater: UpdaterState::default(),
+            lyrics: LyricsState::default(),
         }
     }
 
@@ -178,9 +201,11 @@ mod tests {
     fn tab_cycling_and_digits() {
         assert_eq!(Tab::from_digit(1), Some(Tab::Focus));
         assert_eq!(Tab::from_digit(5), Some(Tab::Ask));
-        assert_eq!(Tab::from_digit(6), None);
-        assert_eq!(Tab::Ask.next(), Tab::Focus);
-        assert_eq!(Tab::Focus.prev(), Tab::Ask);
+        assert_eq!(Tab::from_digit(6), Some(Tab::Notes));
+        assert_eq!(Tab::from_digit(7), None);
+        assert_eq!(Tab::Ask.next(), Tab::Notes);
+        assert_eq!(Tab::Notes.next(), Tab::Focus);
+        assert_eq!(Tab::Focus.prev(), Tab::Notes);
     }
 
     #[test]

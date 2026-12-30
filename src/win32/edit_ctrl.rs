@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -7,17 +7,20 @@ use windows::Win32::Graphics::Gdi::{
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, FF_SWISS, HDC, OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::Controls::{EM_SETLIMITTEXT, EM_SETMARGINS, EM_SETPASSWORDCHAR, EM_SETSEL};
+use windows::Win32::UI::Controls::{
+    EM_LINESCROLL, EM_SETLIMITTEXT, EM_SETMARGINS, EM_SETPASSWORDCHAR, EM_SETSEL,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, SetFocus, VK_CONTROL, VK_ESCAPE, VK_RETURN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, CreateWindowExW, DefWindowProcW, GetWindowTextLengthW, GetWindowTextW,
     PostMessageW, RegisterClassExW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_CHANGE, ES_AUTOHSCROLL, GWLP_WNDPROC,
-    HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE,
-    WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT, WM_KEYDOWN, WM_SETFONT, WNDCLASSEXW,
-    WNDPROC, WS_CHILD, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    ShowWindow, EC_LEFTMARGIN, EC_RIGHTMARGIN, EN_CHANGE, ES_AUTOHSCROLL, ES_AUTOVSCROLL,
+    ES_MULTILINE, ES_WANTRETURN, GWLP_WNDPROC, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE,
+    SW_SHOW, SW_SHOWNOACTIVATE, WA_INACTIVE, WM_ACTIVATE, WM_CHAR, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_KEYDOWN, WM_MOUSEWHEEL, WM_SETFONT, WNDCLASSEXW, WNDPROC, WS_CHILD, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use super::guards::{OwnedHbrush, OwnedHfont, OwnedHwnd};
@@ -33,8 +36,11 @@ const PASSWORD_BULLET: u16 = 0x2022; // '•'
 static MAIN_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static HOST_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static EDIT_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
+static EDIT_MULTI_HWND_RAW: AtomicIsize = AtomicIsize::new(0);
 static BG_BRUSH_RAW: AtomicIsize = AtomicIsize::new(0);
 static ORIG_EDIT_PROC: AtomicIsize = AtomicIsize::new(0);
+static ORIG_EDIT_MULTI_PROC: AtomicIsize = AtomicIsize::new(0);
+static SUPPRESS_CHANGE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EditMode {
@@ -42,6 +48,7 @@ pub enum EditMode {
     ApiKeyMasked,
     AiPrompt,
     TranslatePrompt,
+    NoteBody,
 }
 
 impl EditMode {
@@ -51,27 +58,34 @@ impl EditMode {
             Self::ApiKeyMasked => 256,
             Self::AiPrompt => 300,
             Self::TranslatePrompt => 800,
+            Self::NoteBody => crate::storage::notes::NOTE_MAX_CHARS,
         }
     }
 
     pub fn is_masked(self) -> bool {
         matches!(self, Self::ApiKeyMasked)
     }
+
+    pub fn is_multiline(self) -> bool {
+        matches!(self, Self::NoteBody)
+    }
 }
 
-/// Hosts a dark-styled native Win32 EDIT inside a lightweight owned WS_POPUP window.
+/// Hosts dark-styled native Win32 EDIT controls inside a lightweight owned WS_POPUP window.
 /// Never attaches directly as a child of WS_EX_NOREDIRECTIONBITMAP (which renders invisibly).
 pub struct EditPopup {
     host: OwnedHwnd,
-    edit: HWND,
+    edit_single: HWND,
+    edit_multi: HWND,
     font: OwnedHfont,
+    font_family: String,
     _brush: OwnedHbrush,
     current_mode: Option<EditMode>,
     visible: bool,
 }
 
 impl EditPopup {
-    pub fn new(main_hwnd: HWND, dpi_scale: f32) -> Result<Self, RobiError> {
+    pub fn new(main_hwnd: HWND, dpi_scale: f32, resolved_font: &str) -> Result<Self, RobiError> {
         // SAFETY: NULL module name retrieves current exe HMODULE.
         let hmod = unsafe { GetModuleHandleW(None) }
             .map_err(|e| RobiError::from_hr("GetModuleHandleW", e))?;
@@ -121,7 +135,7 @@ impl EditPopup {
             | WS_VISIBLE
             | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(ES_AUTOHSCROLL as u32);
         // SAFETY: Creates standard EDIT child inside the GDI-backed WS_POPUP host (NOT DComp main).
-        let edit = unsafe {
+        let edit_single = unsafe {
             CreateWindowExW(
                 Default::default(),
                 PCWSTR(edit_cls.as_ptr()),
@@ -138,33 +152,75 @@ impl EditPopup {
             )
         }
         .map_err(|e| RobiError::from_hr("CreateWindowExW(EDIT)", e))?;
-        EDIT_HWND_RAW.store(edit.0 as isize, Ordering::Release);
+        EDIT_HWND_RAW.store(edit_single.0 as isize, Ordering::Release);
 
-        // Subclass EDIT to handle Enter, Esc, and Ctrl+A without system beeps.
-        // SAFETY: Replaces WndProc on our own EDIT control, storing original for chaining.
+        let multi_style = WS_CHILD
+            | windows::Win32::UI::WindowsAndMessaging::WINDOW_STYLE(
+                (ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN) as u32,
+            );
+        // SAFETY: Creates hidden multiline EDIT sibling because ES_MULTILINE cannot be toggled later.
+        let edit_multi = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                PCWSTR(edit_cls.as_ptr()),
+                PCWSTR(empty.as_ptr()),
+                multi_style,
+                0,
+                0,
+                120,
+                90,
+                Some(host.raw()),
+                None,
+                Some(hinst),
+                None,
+            )
+        }
+        .map_err(|e| RobiError::from_hr("CreateWindowExW(EDIT multi)", e))?;
+        EDIT_MULTI_HWND_RAW.store(edit_multi.0 as isize, Ordering::Release);
+
+        // Subclass both EDIT controls to handle Enter, Esc, Ctrl+A, and wheel scrolling.
+        // SAFETY: Replaces WndProc on our own EDIT controls, storing originals for chaining.
         let prev = unsafe {
-            SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_subclass_proc as *const () as isize)
+            SetWindowLongPtrW(
+                edit_single,
+                GWLP_WNDPROC,
+                edit_subclass_proc as *const () as isize,
+            )
         };
         ORIG_EDIT_PROC.store(prev, Ordering::Release);
+        // SAFETY: Replaces WndProc on our multiline EDIT control, storing original for chaining.
+        let prev_multi = unsafe {
+            SetWindowLongPtrW(
+                edit_multi,
+                GWLP_WNDPROC,
+                edit_subclass_proc as *const () as isize,
+            )
+        };
+        ORIG_EDIT_MULTI_PROC.store(prev_multi, Ordering::Release);
 
-        let font = create_edit_font(dpi_scale);
-        apply_edit_font(edit, font.raw());
-        let margin_px = (6.0 * dpi_scale).round() as usize;
-        let margins = (margin_px << 16) | margin_px;
-        // SAFETY: Sets symmetric left/right inner text margins on our EDIT.
+        let font_family = truncate_gdi_face_name(resolved_font);
+        let font = create_edit_font(dpi_scale, &font_family);
+        apply_edit_font(edit_single, font.raw());
+        apply_edit_font(edit_multi, font.raw());
+        apply_edit_margins(edit_single, dpi_scale);
+        apply_edit_margins(edit_multi, dpi_scale);
+
+        // SAFETY: Pre-configure max chars on the multiline notes editor.
         unsafe {
             let _ = SendMessageW(
-                edit,
-                EM_SETMARGINS,
-                Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)),
-                Some(LPARAM(margins as isize)),
+                edit_multi,
+                EM_SETLIMITTEXT,
+                Some(WPARAM(EditMode::NoteBody.max_chars())),
+                Some(LPARAM(0)),
             );
         }
 
         Ok(Self {
             host,
-            edit,
+            edit_single,
+            edit_multi,
             font,
+            font_family,
             _brush: brush,
             current_mode: None,
             visible: false,
@@ -172,11 +228,20 @@ impl EditPopup {
     }
 
     pub fn is_own_hwnd(&self, hwnd: HWND) -> bool {
-        !hwnd.is_invalid() && (hwnd == self.host.raw() || hwnd == self.edit)
+        !hwnd.is_invalid()
+            && (hwnd == self.host.raw() || hwnd == self.edit_single || hwnd == self.edit_multi)
     }
 
     pub fn current_mode(&self) -> Option<EditMode> {
         self.current_mode
+    }
+
+    fn active_edit(&self) -> HWND {
+        if self.current_mode.is_some_and(EditMode::is_multiline) {
+            self.edit_multi
+        } else {
+            self.edit_single
+        }
     }
 
     pub fn show_at(
@@ -191,26 +256,38 @@ impl EditPopup {
         self.current_mode = Some(mode);
 
         if leaving_masked {
-            // Wipe masked key bytes from EDIT buffer before clearing password mask.
-            self.set_text("");
+            // Wipe masked key bytes from single-line EDIT buffer before clearing password mask.
+            set_hwnd_text_suppressed(self.edit_single, "");
         }
 
         if mode_changed {
-            let pass_char = if mode.is_masked() { PASSWORD_BULLET } else { 0 };
-            // SAFETY: Updates max text length and password masking dynamically per mode.
-            unsafe {
-                let _ = SendMessageW(
-                    self.edit,
-                    EM_SETPASSWORDCHAR,
-                    Some(WPARAM(pass_char as usize)),
-                    Some(LPARAM(0)),
-                );
-                let _ = SendMessageW(
-                    self.edit,
-                    EM_SETLIMITTEXT,
-                    Some(WPARAM(mode.max_chars())),
-                    Some(LPARAM(0)),
-                );
+            if mode.is_multiline() {
+                // SAFETY: Configures max text length on multiline EDIT control.
+                unsafe {
+                    let _ = SendMessageW(
+                        self.edit_multi,
+                        EM_SETLIMITTEXT,
+                        Some(WPARAM(mode.max_chars())),
+                        Some(LPARAM(0)),
+                    );
+                }
+            } else {
+                let pass_char = if mode.is_masked() { PASSWORD_BULLET } else { 0 };
+                // SAFETY: Updates max text length and password masking dynamically on single-line EDIT.
+                unsafe {
+                    let _ = SendMessageW(
+                        self.edit_single,
+                        EM_SETPASSWORDCHAR,
+                        Some(WPARAM(pass_char as usize)),
+                        Some(LPARAM(0)),
+                    );
+                    let _ = SendMessageW(
+                        self.edit_single,
+                        EM_SETLIMITTEXT,
+                        Some(WPARAM(mode.max_chars())),
+                        Some(LPARAM(0)),
+                    );
+                }
             }
         }
 
@@ -220,9 +297,14 @@ impl EditPopup {
 
         let w = (screen_rect.right - screen_rect.left).max(16);
         let h = (screen_rect.bottom - screen_rect.top).max(16);
-        let pad_y = (h - 20).max(0) / 2;
+        let active = self.active_edit();
+        let inactive = if mode.is_multiline() {
+            self.edit_single
+        } else {
+            self.edit_multi
+        };
 
-        // SAFETY: Repositions owned popup host above browsers and fills inner EDIT cleanly.
+        // SAFETY: Repositions owned popup host above browsers and sizes active EDIT cleanly.
         unsafe {
             let _ = SetWindowPos(
                 self.host.raw(),
@@ -237,21 +319,37 @@ impl EditPopup {
                     SWP_NOACTIVATE
                 },
             );
-            let _ = SetWindowPos(
-                self.edit,
-                None,
-                0,
-                pad_y.min(6),
-                w,
-                (h - pad_y.min(6)).max(14),
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            let _ = ShowWindow(inactive, SW_HIDE);
+            if mode.is_multiline() {
+                let _ = SetWindowPos(
+                    self.edit_multi,
+                    None,
+                    0,
+                    4,
+                    w,
+                    (h - 8).max(16),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            } else {
+                let pad_y = (h - 20).max(0) / 2;
+                let top = pad_y.min(6);
+                let _ = SetWindowPos(
+                    self.edit_single,
+                    None,
+                    0,
+                    top,
+                    w,
+                    (h - top).max(14),
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
+            let _ = ShowWindow(active, SW_SHOW);
             let _ = ShowWindow(
                 self.host.raw(),
                 if focus { SW_SHOW } else { SW_SHOWNOACTIVATE },
             );
             if focus {
-                let _ = SetFocus(Some(self.edit));
+                let _ = SetFocus(Some(active));
             }
         }
         self.visible = true;
@@ -259,10 +357,11 @@ impl EditPopup {
 
     pub fn focus_input(&self) {
         if self.visible {
-            // SAFETY: Moves keyboard focus to our visible EDIT window.
+            let active = self.active_edit();
+            // SAFETY: Moves keyboard focus to our visible active EDIT window.
             unsafe {
                 let _ = ShowWindow(self.host.raw(), SW_SHOW);
-                let _ = SetFocus(Some(self.edit));
+                let _ = SetFocus(Some(active));
             }
         }
     }
@@ -270,7 +369,7 @@ impl EditPopup {
     pub fn hide(&mut self) {
         if self.current_mode == Some(EditMode::ApiKeyMasked) {
             // Wipe any unsaved plaintext key bytes when hiding/cancelling.
-            self.set_text("");
+            set_hwnd_text_suppressed(self.edit_single, "");
         }
         if !self.visible {
             return;
@@ -281,33 +380,51 @@ impl EditPopup {
     }
 
     pub fn text(&self) -> String {
+        let hwnd = self.active_edit();
         // SAFETY: Queries UTF-16 length of our own EDIT control.
-        let len = unsafe { GetWindowTextLengthW(self.edit) };
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
         if len <= 0 {
             return String::new();
         }
         let mut buf = vec![0u16; len as usize + 1];
         // SAFETY: buf capacity matches len + 1.
-        let read = unsafe { GetWindowTextW(self.edit, &mut buf) };
-        let out = if read > 0 {
+        let read = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        let mut out = if read > 0 {
             String::from_utf16_lossy(&buf[..read as usize])
         } else {
             String::new()
         };
         // Wipe temporary UTF-16 buffer promptly so masked API keys do not linger on the heap.
         super::dpapi::volatile_zeroize_u16(&mut buf);
+        if self.current_mode.is_some_and(EditMode::is_multiline) {
+            out = out.replace("\r\n", "\n").replace('\r', "\n");
+        }
         out
     }
 
     pub fn set_text(&self, text: &str) {
-        let w = wide_null(text);
-        // SAFETY: Null-terminated UTF-16 buffer lives across SetWindowTextW.
-        let _ = unsafe { SetWindowTextW(self.edit, PCWSTR(w.as_ptr())) };
+        if self.current_mode.is_some_and(EditMode::is_multiline) {
+            let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+            let crlf = normalized.replace('\n', "\r\n");
+            set_hwnd_text_suppressed(self.edit_multi, &crlf);
+        } else {
+            set_hwnd_text_suppressed(self.edit_single, text);
+        }
+    }
+
+    pub fn set_font(&mut self, dpi_scale: f32, resolved_font: &str) {
+        self.font_family = truncate_gdi_face_name(resolved_font);
+        self.font = create_edit_font(dpi_scale, &self.font_family);
+        apply_edit_font(self.edit_single, self.font.raw());
+        apply_edit_font(self.edit_multi, self.font.raw());
     }
 
     pub fn update_dpi(&mut self, dpi_scale: f32) {
-        self.font = create_edit_font(dpi_scale);
-        apply_edit_font(self.edit, self.font.raw());
+        self.font = create_edit_font(dpi_scale, &self.font_family);
+        apply_edit_font(self.edit_single, self.font.raw());
+        apply_edit_font(self.edit_multi, self.font.raw());
+        apply_edit_margins(self.edit_single, dpi_scale);
+        apply_edit_margins(self.edit_multi, dpi_scale);
     }
 }
 
@@ -315,14 +432,63 @@ impl Drop for EditPopup {
     fn drop(&mut self) {
         HOST_HWND_RAW.store(0, Ordering::Release);
         EDIT_HWND_RAW.store(0, Ordering::Release);
+        EDIT_MULTI_HWND_RAW.store(0, Ordering::Release);
         BG_BRUSH_RAW.store(0, Ordering::Release);
         MAIN_HWND_RAW.store(0, Ordering::Release);
+        ORIG_EDIT_PROC.store(0, Ordering::Release);
+        ORIG_EDIT_MULTI_PROC.store(0, Ordering::Release);
     }
 }
 
-fn create_edit_font(dpi_scale: f32) -> OwnedHfont {
+fn set_hwnd_text_suppressed(hwnd: HWND, text: &str) {
+    let w = wide_null(text);
+    SUPPRESS_CHANGE.store(true, Ordering::Release);
+    // SAFETY: Null-terminated UTF-16 buffer lives across SetWindowTextW.
+    let _ = unsafe { SetWindowTextW(hwnd, PCWSTR(w.as_ptr())) };
+    SUPPRESS_CHANGE.store(false, Ordering::Release);
+}
+
+fn apply_edit_margins(edit: HWND, dpi_scale: f32) {
+    let margin_px = (6.0 * dpi_scale).round() as usize;
+    let margins = (margin_px << 16) | margin_px;
+    // SAFETY: Sets symmetric left/right inner text margins on our EDIT.
+    unsafe {
+        let _ = SendMessageW(
+            edit,
+            EM_SETMARGINS,
+            Some(WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize)),
+            Some(LPARAM(margins as isize)),
+        );
+    }
+}
+
+/// Truncates a font family name to at most 31 UTF-16 code units (`LF_FACESIZE - 1`).
+pub fn truncate_gdi_face_name(family: &str) -> String {
+    let trimmed = family.trim();
+    if trimmed.is_empty() {
+        return "Segoe UI".to_string();
+    }
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in trimmed.chars() {
+        let next = ch.len_utf16();
+        if units + next > 31 {
+            break;
+        }
+        out.push(ch);
+        units += next;
+    }
+    if out.is_empty() {
+        "Segoe UI".to_string()
+    } else {
+        out
+    }
+}
+
+fn create_edit_font(dpi_scale: f32, face_name: &str) -> OwnedHfont {
     let px = -((12.5 * dpi_scale).round() as i32).max(11);
-    let face = wide_null("Segoe UI");
+    let safe_name = truncate_gdi_face_name(face_name);
+    let face = wide_null(&safe_name);
     // SAFETY: Creates crisp ClearType UI font wrapped in OwnedHfont.
     let font = unsafe {
         CreateFontW(
@@ -373,7 +539,7 @@ unsafe extern "system" fn host_wndproc(
         }
         WM_COMMAND => {
             let code = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if code == EN_CHANGE {
+            if code == EN_CHANGE && !SUPPRESS_CHANGE.load(Ordering::Acquire) {
                 post_to_main(WM_APP_EDIT_CHANGED);
             }
             LRESULT(0)
@@ -384,7 +550,9 @@ unsafe extern "system" fn host_wndproc(
                 let gaining = HWND(lparam.0 as *mut std::ffi::c_void);
                 let main = HWND(MAIN_HWND_RAW.load(Ordering::Acquire) as *mut std::ffi::c_void);
                 let edit = HWND(EDIT_HWND_RAW.load(Ordering::Acquire) as *mut std::ffi::c_void);
-                if gaining != main && gaining != edit {
+                let edit_multi =
+                    HWND(EDIT_MULTI_HWND_RAW.load(Ordering::Acquire) as *mut std::ffi::c_void);
+                if gaining != main && gaining != edit && gaining != edit_multi {
                     post_to_main(WM_APP_EDIT_FOCUS_LOST);
                 }
             }
@@ -400,9 +568,10 @@ unsafe extern "system" fn edit_subclass_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let is_multi = hwnd.0 as isize == EDIT_MULTI_HWND_RAW.load(Ordering::Acquire);
     if msg == WM_KEYDOWN {
         let vk = wparam.0 as u16;
-        if vk == VK_RETURN.0 {
+        if vk == VK_RETURN.0 && !is_multi {
             post_to_main(WM_APP_EDIT_SUBMIT);
             return LRESULT(0);
         }
@@ -415,14 +584,36 @@ unsafe extern "system" fn edit_subclass_proc(
             return LRESULT(0);
         }
     } else if msg == WM_CHAR {
-        // Suppress Windows beep for intercepted Enter/Esc/Ctrl+A.
+        // Suppress Windows beep for intercepted Enter (single-line only), Esc, and Ctrl+A.
         let ch = wparam.0 as u32;
-        if ch == b'\r' as u32 || ch == b'\n' as u32 || ch == 0x1B || ch == 0x01 {
+        if (!is_multi && (ch == b'\r' as u32 || ch == b'\n' as u32)) || ch == 0x1B || ch == 0x01 {
             return LRESULT(0);
         }
+    } else if msg == WM_MOUSEWHEEL && is_multi {
+        let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+        let step = if delta > 0 {
+            -((delta / 120).max(1) * 3)
+        } else if delta < 0 {
+            ((-delta) / 120).max(1) * 3
+        } else {
+            0
+        };
+        if step != 0 {
+            let _ = SendMessageW(
+                hwnd,
+                EM_LINESCROLL,
+                Some(WPARAM(0)),
+                Some(LPARAM(step as isize)),
+            );
+        }
+        return LRESULT(0);
     }
 
-    let orig = ORIG_EDIT_PROC.load(Ordering::Acquire);
+    let orig = if is_multi {
+        ORIG_EDIT_MULTI_PROC.load(Ordering::Acquire)
+    } else {
+        ORIG_EDIT_PROC.load(Ordering::Acquire)
+    };
     if orig != 0 {
         let proc_fn: WNDPROC = std::mem::transmute::<isize, WNDPROC>(orig);
         CallWindowProcW(proc_fn, hwnd, msg, wparam, lparam)
@@ -437,5 +628,23 @@ fn post_to_main(msg: u32) {
         let main = HWND(raw as *mut std::ffi::c_void);
         // SAFETY: Posts notification harmlessly if main window is shutting down.
         let _ = unsafe { PostMessageW(Some(main), msg, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncates_gdi_face_name_safely_within_31_utf16_units() {
+        assert_eq!(truncate_gdi_face_name(""), "Segoe UI");
+        assert_eq!(truncate_gdi_face_name("   "), "Segoe UI");
+        assert_eq!(
+            truncate_gdi_face_name("  Hitmarker Text "),
+            "Hitmarker Text"
+        );
+        let long = "Very Long Custom System Font Family Name Example";
+        let truncated = truncate_gdi_face_name(long);
+        assert_eq!(truncated.encode_utf16().count(), 31);
     }
 }

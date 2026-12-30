@@ -1,4 +1,5 @@
 pub mod config;
+pub mod notes;
 pub mod rates_cache;
 
 use std::fs::{self, File};

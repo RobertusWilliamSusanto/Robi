@@ -1,23 +1,16 @@
 pub mod animation;
 pub mod dcomp;
+pub mod dwrite;
 pub mod eyes;
 pub mod views;
 
 use std::time::Instant;
 
-use windows::core::PCWSTR;
 use windows::Foundation::Numerics::Vector2;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct2D::{
     ID2D1SolidColorBrush, ID2D1StrokeStyle, D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND,
     D2D1_STROKE_STYLE_PROPERTIES,
-};
-use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory, IDWriteTextFormat, IDWriteTypography, DWRITE_FONT_FEATURE,
-    DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
-    DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_REGULAR, DWRITE_FONT_WEIGHT_SEMI_BOLD,
-    DWRITE_PARAGRAPH_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_ALIGNMENT_LEADING,
-    DWRITE_WORD_WRAPPING_WRAP,
 };
 use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET};
 
@@ -26,18 +19,58 @@ use self::animation::{
     EXPANDED_W_DIP, HAIRLINE_H_DIP, HAIRLINE_R_DIP, HAIRLINE_W_DIP, HOVER_PEEK_W_DIP,
 };
 use self::dcomp::DCompPipeline;
+use self::dwrite::TextFormats;
 use self::eyes::{CollapsedVisualState, EyeVisual, EYE_GAP_DIP, EYE_W_DIP};
 use self::views::ai_translate::AiHitZones;
 use self::views::currency::CurrencyHitZones;
 use self::views::hardware::HardwareHitZones;
+use self::views::notes::NotesHitZones;
 use self::views::pomodoro::PomodoroHitZones;
 use self::views::quick_controls::QuickHitZones;
 use self::views::{draw_text, rgba, DipRect};
+use crate::modules::updater::UpdateAction;
 use crate::state::{AppMode, AppState, HoverTarget, Tab};
-use crate::win32::{wide_null, RobiError};
+use crate::win32::RobiError;
+
+pub struct UpdateBannerZones {
+    pub bar: DipRect,
+    pub label_rect: DipRect,
+    pub open_btn: DipRect,
+    pub dismiss_btn: DipRect,
+}
+
+impl UpdateBannerZones {
+    pub fn for_tab(tab: Tab) -> Self {
+        let bar = match tab {
+            Tab::Quick => DipRect::new(14.0, 256.0, 356.0, 24.0),
+            Tab::Focus | Tab::Hardware | Tab::Fx | Tab::Ask | Tab::Notes => {
+                DipRect::new(14.0, 273.0, 392.0, 20.0)
+            }
+        };
+        let dismiss_btn = DipRect::new(bar.right - 56.0, bar.top + 1.0, 54.0, bar.height() - 2.0);
+        let open_btn = DipRect::new(
+            dismiss_btn.left - 48.0,
+            bar.top + 1.0,
+            44.0,
+            bar.height() - 2.0,
+        );
+        let label_rect = DipRect::new(
+            bar.left + 8.0,
+            bar.top,
+            open_btn.left - bar.left - 12.0,
+            bar.height(),
+        );
+        Self {
+            bar,
+            label_rect,
+            open_btn,
+            dismiss_btn,
+        }
+    }
+}
 
 pub struct ExpandedHitZones {
-    pub tabs: [(Tab, DipRect); 5],
+    pub tabs: [(Tab, DipRect); 6],
     pub sleep_btn: DipRect,
     pub collapse_btn: DipRect,
     pub pomodoro: PomodoroHitZones,
@@ -45,6 +78,7 @@ pub struct ExpandedHitZones {
     pub quick: QuickHitZones,
     pub currency: CurrencyHitZones,
     pub ai: AiHitZones,
+    pub notes: NotesHitZones,
 }
 
 impl ExpandedHitZones {
@@ -52,30 +86,21 @@ impl ExpandedHitZones {
         let mut x = 14.0_f32;
         let top = 14.0_f32;
         let h = 32.0_f32;
-        let tab_w = 60.0_f32;
-        let tab_gap = 4.0_f32;
+        let gap = 3.0_f32;
 
-        let tabs = [
-            (Tab::Focus, DipRect::new(x, top, tab_w, h)),
-            (
-                Tab::Hardware,
-                DipRect::new(x + tab_w + tab_gap, top, 70.0, h),
-            ),
-            (
-                Tab::Quick,
-                DipRect::new(
-                    {
-                        x += tab_w + tab_gap + 70.0 + tab_gap;
-                        x
-                    },
-                    top,
-                    58.0,
-                    h,
-                ),
-            ),
-            (Tab::Fx, DipRect::new(x + 62.0, top, 44.0, h)),
-            (Tab::Ask, DipRect::new(x + 110.0, top, 48.0, h)),
+        let widths = [
+            (Tab::Focus, 52.0_f32),
+            (Tab::Hardware, 70.0_f32),
+            (Tab::Quick, 52.0_f32),
+            (Tab::Fx, 38.0_f32),
+            (Tab::Ask, 44.0_f32),
+            (Tab::Notes, 54.0_f32),
         ];
+        let mut tabs = [(Tab::Focus, DipRect::new(0.0, 0.0, 0.0, 0.0)); 6];
+        for (i, (tab, w)) in widths.into_iter().enumerate() {
+            tabs[i] = (tab, DipRect::new(x, top, w, h));
+            x += w + gap;
+        }
 
         let collapse_btn = DipRect::new(EXPANDED_W_DIP - 14.0 - 28.0, 16.0, 28.0, 28.0);
         let sleep_btn = DipRect::new(collapse_btn.left - 32.0, 16.0, 28.0, 28.0);
@@ -89,10 +114,28 @@ impl ExpandedHitZones {
             quick: QuickHitZones::compute(),
             currency: CurrencyHitZones::compute(),
             ai: AiHitZones::compute(),
+            notes: NotesHitZones::compute(),
         }
     }
 
     pub fn hit_test(&self, state: &AppState, x_dip: f32, y_dip: f32) -> HoverTarget {
+        if state.mode == AppMode::Expanded
+            && state
+                .updater
+                .visible_update(&state.config.updates.dismissed_version)
+                .is_some()
+        {
+            let banner = UpdateBannerZones::for_tab(state.active_tab);
+            if banner.open_btn.contains(x_dip, y_dip) {
+                return HoverTarget::Update(UpdateAction::Open);
+            }
+            if banner.dismiss_btn.contains(x_dip, y_dip) {
+                return HoverTarget::Update(UpdateAction::Dismiss);
+            }
+            if banner.bar.contains(x_dip, y_dip) {
+                return HoverTarget::None;
+            }
+        }
         for (tab, rect) in self.tabs {
             if rect.contains(x_dip, y_dip) {
                 return HoverTarget::Tab(tab);
@@ -138,171 +181,21 @@ impl ExpandedHitZones {
                     return HoverTarget::Ai(a);
                 }
             }
+            Tab::Notes => {
+                if let Some(a) = self.notes.hit_test(&state.notes, x_dip, y_dip) {
+                    return HoverTarget::Notes(a);
+                }
+            }
         }
         HoverTarget::None
     }
 }
 
-struct TextFormats {
-    wordmark: IDWriteTextFormat,
-    tab: IDWriteTextFormat,
-    display: IDWriteTextFormat,
-    heading: IDWriteTextFormat,
-    body: IDWriteTextFormat,
-    caption: IDWriteTextFormat,
-    caption_center: IDWriteTextFormat,
-    glyph: IDWriteTextFormat,
-    typography_tnum: IDWriteTypography,
-}
-
-impl TextFormats {
-    fn new(factory: &IDWriteFactory) -> Result<Self, RobiError> {
-        let family = pick_font_family(factory);
-        let display_family = pick_font_family_or(factory, "Segoe UI Variable Display", family);
-
-        // SAFETY: Creates DirectWrite typography enabling tabular numerals (tnum).
-        let typography_tnum = unsafe { factory.CreateTypography() }
-            .map_err(|e| RobiError::from_hr("CreateTypography", e))?;
-        let feat = DWRITE_FONT_FEATURE {
-            nameTag: DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES,
-            parameter: 1,
-        };
-        // SAFETY: Enables OpenType tabular figures feature on typography object.
-        unsafe { typography_tnum.AddFontFeature(feat) }
-            .map_err(|e| RobiError::from_hr("AddFontFeature(tnum)", e))?;
-
-        Ok(Self {
-            wordmark: make_format(
-                factory,
-                family,
-                12.5,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?,
-            tab: make_format(
-                factory,
-                family,
-                12.0,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?,
-            display: make_format(
-                factory,
-                display_family,
-                40.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?,
-            heading: make_format(
-                factory,
-                display_family,
-                19.0,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?,
-            body: make_format(
-                factory,
-                family,
-                12.5,
-                DWRITE_FONT_WEIGHT_REGULAR,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?,
-            caption: make_format(
-                factory,
-                family,
-                11.0,
-                DWRITE_FONT_WEIGHT_REGULAR,
-                DWRITE_TEXT_ALIGNMENT_LEADING,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?,
-            caption_center: make_format(
-                factory,
-                family,
-                11.0,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?,
-            glyph: make_format(
-                factory,
-                family,
-                13.0,
-                DWRITE_FONT_WEIGHT_MEDIUM,
-                DWRITE_TEXT_ALIGNMENT_CENTER,
-                DWRITE_PARAGRAPH_ALIGNMENT_CENTER,
-            )?,
-            typography_tnum,
-        })
-    }
-}
-
-fn pick_font_family(factory: &IDWriteFactory) -> &'static str {
-    pick_font_family_or(factory, "Segoe UI Variable Text", "Segoe UI")
-}
-
-fn pick_font_family_or(
-    factory: &IDWriteFactory,
-    preferred: &'static str,
-    fallback: &'static str,
-) -> &'static str {
-    let mut collection = None;
-    // SAFETY: Queries system font collection without modifying fonts.
-    if unsafe { factory.GetSystemFontCollection(&mut collection, false) }.is_ok() {
-        if let Some(col) = collection {
-            let name = wide_null(preferred);
-            let mut idx = 0u32;
-            let mut exists = false.into();
-            // SAFETY: name is null-terminated UTF-16 and out pointers are stack locals.
-            if unsafe { col.FindFamilyName(PCWSTR(name.as_ptr()), &mut idx, &mut exists) }.is_ok()
-                && exists.as_bool()
-            {
-                return preferred;
-            }
-        }
-    }
-    fallback
-}
-
-fn make_format(
-    factory: &IDWriteFactory,
-    family: &str,
-    size_dip: f32,
-    weight: windows::Win32::Graphics::DirectWrite::DWRITE_FONT_WEIGHT,
-    align: windows::Win32::Graphics::DirectWrite::DWRITE_TEXT_ALIGNMENT,
-    valign: windows::Win32::Graphics::DirectWrite::DWRITE_PARAGRAPH_ALIGNMENT,
-) -> Result<IDWriteTextFormat, RobiError> {
-    let fam_w = wide_null(family);
-    let loc_w = wide_null("en-us");
-    // SAFETY: String buffers remain pinned throughout CreateTextFormat.
-    let fmt = unsafe {
-        factory.CreateTextFormat(
-            PCWSTR(fam_w.as_ptr()),
-            None,
-            weight,
-            DWRITE_FONT_STYLE_NORMAL,
-            DWRITE_FONT_STRETCH_NORMAL,
-            size_dip,
-            PCWSTR(loc_w.as_ptr()),
-        )
-    }
-    .map_err(|e| RobiError::from_hr("CreateTextFormat", e))?;
-    // SAFETY: Configures alignment and wrapping on freshly created text format.
-    unsafe {
-        let _ = fmt.SetTextAlignment(align);
-        let _ = fmt.SetParagraphAlignment(valign);
-        let _ = fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
-    }
-    Ok(fmt)
-}
-
 pub struct Renderer {
     hwnd: HWND,
     dpi_scale: f32,
+    requested_font: String,
+    resolved_font: String,
     pipeline: DCompPipeline,
     formats: TextFormats,
     brush: ID2D1SolidColorBrush,
@@ -311,9 +204,9 @@ pub struct Renderer {
 }
 
 impl Renderer {
-    pub fn new(hwnd: HWND, dpi_scale: f32) -> Result<Self, RobiError> {
+    pub fn new(hwnd: HWND, dpi_scale: f32, font_family: &str) -> Result<Self, RobiError> {
         let pipeline = DCompPipeline::new(hwnd, dpi_scale)?;
-        let formats = TextFormats::new(&pipeline.dwrite_factory)?;
+        let (formats, resolved_font) = TextFormats::new(&pipeline.dwrite_factory, font_family)?;
         let color = rgba(255, 255, 255, 1.0);
         // SAFETY: d2d_context is initialized and valid on the UI thread.
         let brush = unsafe { pipeline.d2d_context.CreateSolidColorBrush(&color, None) }
@@ -340,12 +233,27 @@ impl Renderer {
         Ok(Self {
             hwnd,
             dpi_scale,
+            requested_font: font_family.to_string(),
+            resolved_font,
             pipeline,
             formats,
             brush,
             round_stroke,
             hit_zones: ExpandedHitZones::compute(),
         })
+    }
+
+    pub fn resolved_font(&self) -> &str {
+        &self.resolved_font
+    }
+
+    pub fn set_font_family(&mut self, font_family: &str) -> Result<(), RobiError> {
+        let (formats, resolved_font) =
+            TextFormats::new(&self.pipeline.dwrite_factory, font_family)?;
+        self.formats = formats;
+        self.requested_font = font_family.to_string();
+        self.resolved_font = resolved_font;
+        Ok(())
     }
 
     pub fn hit_zones(&self) -> &ExpandedHitZones {
@@ -369,7 +277,7 @@ impl Renderer {
         if let Err(err) = self.draw_inner(state, frame, win_w_dip, win_h_dip, eye_visual, now) {
             if matches!(err, RobiError::HResult { code, .. } if code == DXGI_ERROR_DEVICE_REMOVED.0 || code == DXGI_ERROR_DEVICE_RESET.0)
             {
-                *self = Self::new(self.hwnd, self.dpi_scale)?;
+                *self = Self::new(self.hwnd, self.dpi_scale, &self.requested_font)?;
                 return self.draw_inner(state, frame, win_w_dip, win_h_dip, eye_visual, now);
             }
             return Err(err);
@@ -566,7 +474,10 @@ impl Renderer {
         let cy = (pill.top + pill.bottom) * 0.5;
         let cluster_w = EYE_W_DIP * 2.0 + EYE_GAP_DIP;
 
-        let show_pomo_badge = state.config.general.show_pomodoro_minutes_collapsed
+        let show_lyrics =
+            state.config.lyrics.enabled && state.lyrics.is_playing() && peek_label_opacity < 0.05;
+        let show_pomo_badge = !show_lyrics
+            && state.config.general.show_pomodoro_minutes_collapsed
             && state.pomodoro.is_running()
             && peek_label_opacity < 0.05;
 
@@ -575,7 +486,9 @@ impl Renderer {
             / (HOVER_PEEK_W_DIP - COLLAPSED_IDLE_W_DIP))
             .clamp(0.0, 1.0);
         let centered_left = pill.left + (pill.width() - cluster_w) * 0.5;
-        let eye_left = if show_pomo_badge {
+        let eye_left = if show_lyrics {
+            pill.left + 10.0
+        } else if show_pomo_badge {
             pill.left + 12.0
         } else {
             centered_left + (pill.left + 14.0 - centered_left) * t_wide
@@ -592,6 +505,22 @@ impl Renderer {
                 cy,
                 opacity,
             );
+        }
+
+        if show_lyrics {
+            let (line_text, is_synced) = state.lyrics.display_line();
+            views::collapsed::draw_lyrics_pill(
+                ctx,
+                &self.brush,
+                &self.formats.lyrics,
+                pill,
+                eye_left + cluster_w + 7.0,
+                &line_text,
+                is_synced,
+                hovered,
+                opacity,
+            );
+            return;
         }
 
         if show_pomo_badge {
@@ -830,9 +759,94 @@ impl Renderer {
                     alpha,
                 );
             }
+            Tab::Notes => {
+                let hov = match state.hover {
+                    HoverTarget::Notes(a) => Some(a),
+                    _ => None,
+                };
+                views::notes::draw(
+                    ctx,
+                    &self.pipeline.dwrite_factory,
+                    &self.formats.typography_tnum,
+                    &self.brush,
+                    &self.formats.caption,
+                    &self.formats.caption_center,
+                    &state.notes,
+                    &self.hit_zones.notes,
+                    hov,
+                    alpha,
+                );
+            }
         }
 
-        if !state.hotkey_conflicts.is_empty()
+        let visible_update = if state.mode == AppMode::Expanded {
+            state
+                .updater
+                .visible_update(&state.config.updates.dismissed_version)
+        } else {
+            None
+        };
+        if let Some(rel) = visible_update {
+            let banner = UpdateBannerZones::for_tab(state.active_tab);
+            self.brush.SetColor(&rgba(18, 22, 32, 0.97 * alpha));
+            ctx.FillRoundedRectangle(&banner.bar.to_rounded(7.0), &self.brush);
+            self.brush.SetColor(&rgba(0x4F, 0x9C, 0xF9, 0.14 * alpha));
+            ctx.FillRoundedRectangle(&banner.bar.to_rounded(7.0), &self.brush);
+            self.brush.SetColor(&rgba(0x4F, 0x9C, 0xF9, 0.30 * alpha));
+            ctx.DrawRoundedRectangle(&banner.bar.to_rounded(7.0), &self.brush, 1.0, None);
+
+            let label = format!("Update {} available", rel.tag_name);
+            self.brush.SetColor(&rgba(244, 244, 246, alpha));
+            draw_text(
+                ctx,
+                &self.brush,
+                &label,
+                banner.label_rect,
+                &self.formats.caption,
+            );
+
+            let open_hover = state.hover == HoverTarget::Update(UpdateAction::Open);
+            self.brush.SetColor(&rgba(
+                0x4F,
+                0x9C,
+                0xF9,
+                if open_hover {
+                    0.38 * alpha
+                } else {
+                    0.24 * alpha
+                },
+            ));
+            ctx.FillRoundedRectangle(&banner.open_btn.to_rounded(5.0), &self.brush);
+            self.brush.SetColor(&rgba(244, 244, 246, alpha));
+            draw_text(
+                ctx,
+                &self.brush,
+                "Open",
+                banner.open_btn,
+                &self.formats.caption_center,
+            );
+
+            let dismiss_hover = state.hover == HoverTarget::Update(UpdateAction::Dismiss);
+            self.brush.SetColor(&rgba(
+                255,
+                255,
+                255,
+                if dismiss_hover {
+                    0.15 * alpha
+                } else {
+                    0.08 * alpha
+                },
+            ));
+            ctx.FillRoundedRectangle(&banner.dismiss_btn.to_rounded(5.0), &self.brush);
+            self.brush.SetColor(&rgba(180, 180, 192, alpha));
+            draw_text(
+                ctx,
+                &self.brush,
+                "Dismiss",
+                banner.dismiss_btn,
+                &self.formats.caption_center,
+            );
+        } else if !state.hotkey_conflicts.is_empty()
             && !matches!(state.active_tab, Tab::Focus | Tab::Quick)
         {
             self.brush.SetColor(&rgba(234, 179, 8, alpha));
@@ -882,6 +896,91 @@ mod tests {
                 z.collapse_btn.top + 10.0
             ),
             HoverTarget::CollapseBtn
+        );
+    }
+
+    #[test]
+    fn update_banner_isolates_hits_and_avoids_controls() {
+        fn overlaps(a: DipRect, b: DipRect) -> bool {
+            a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+        }
+
+        let z = ExpandedHitZones::compute();
+        let default_banner = UpdateBannerZones::for_tab(Tab::Focus);
+        for (_, r) in z.pomodoro.presets {
+            assert!(!overlaps(default_banner.bar, r));
+        }
+        for r in z.hardware.end_buttons {
+            assert!(!overlaps(default_banner.bar, r));
+        }
+        assert!(!overlaps(default_banner.bar, z.currency.refresh_btn));
+        assert!(!overlaps(default_banner.bar, z.ai.response_pane));
+        assert!(!overlaps(default_banner.bar, z.notes.summary_pane));
+        assert!(!overlaps(default_banner.bar, z.notes.show_summary_btn));
+        assert!(!overlaps(
+            default_banner.bar,
+            z.notes.copy_summary_collapsed_btn
+        ));
+
+        let quick_banner = UpdateBannerZones::for_tab(Tab::Quick);
+        assert!(!overlaps(quick_banner.bar, z.quick.settings_btn));
+
+        let mut st = AppState::new(crate::win32::window::MonitorLayout::default(), &[]);
+        st.config.updates.dismissed_version.clear();
+        st.updater.latest = Some(crate::modules::updater::ReleaseInfo {
+            tag_name: "v0.9.0".to_string(),
+            html_url: "https://github.com/RobertusWilliamSusanto/Robi/releases/tag/v0.9.0"
+                .to_string(),
+        });
+        st.active_tab = Tab::Hardware;
+        st.gaming.notify_denied = true;
+
+        // Hidden outside AppMode::Expanded.
+        st.mode = AppMode::Collapsed;
+        assert_eq!(
+            z.hit_test(
+                &st,
+                default_banner.open_btn.left + 4.0,
+                default_banner.open_btn.top + 4.0
+            ),
+            HoverTarget::Hardware(views::hardware::HardwareAction::OpenNotifySettings)
+        );
+        st.mode = AppMode::GamingHud;
+        assert_eq!(
+            z.hit_test(
+                &st,
+                default_banner.dismiss_btn.left + 4.0,
+                default_banner.dismiss_btn.top + 4.0
+            ),
+            HoverTarget::Hardware(views::hardware::HardwareAction::OpenNotifySettings)
+        );
+
+        // Active and isolated in AppMode::Expanded.
+        st.mode = AppMode::Expanded;
+        assert_eq!(
+            z.hit_test(
+                &st,
+                default_banner.open_btn.left + 4.0,
+                default_banner.open_btn.top + 4.0
+            ),
+            HoverTarget::Update(UpdateAction::Open)
+        );
+        assert_eq!(
+            z.hit_test(
+                &st,
+                default_banner.dismiss_btn.left + 4.0,
+                default_banner.dismiss_btn.top + 4.0
+            ),
+            HoverTarget::Update(UpdateAction::Dismiss)
+        );
+        // Body click over Tab 2's notify_hint is consumed (does not fall through).
+        assert_eq!(
+            z.hit_test(
+                &st,
+                default_banner.label_rect.left + 8.0,
+                default_banner.label_rect.top + 8.0
+            ),
+            HoverTarget::None
         );
     }
 }
