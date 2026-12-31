@@ -85,6 +85,74 @@ pub fn sanitize_title(raw: &str) -> String {
         .to_string()
 }
 
+/// Returns the first artist before common collaboration separators (case-insensitive).
+pub fn extract_primary_artist(artist: &str) -> &str {
+    const SEPS: &[&str] = &[",", "&", " feat. ", " ft. ", " featuring ", " with ", " x "];
+    let trimmed = artist.trim();
+    if trimmed.is_empty() {
+        return "";
+    }
+    // ASCII case-folding preserves UTF-8 byte offsets 1:1.
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(idx) = SEPS.iter().filter_map(|sep| lower.find(sep)).min() {
+        let primary = trimmed[..idx].trim();
+        if !primary.is_empty() {
+            return primary;
+        }
+    }
+    trimmed
+}
+
+/// Strips parenthetical and bracketed version suffixes (`(...)`, `[...]`) while keeping a non-empty core title.
+pub fn strip_version_tags(title: &str) -> String {
+    let original = collapse_spaces(title);
+    if original.is_empty() || !original.contains(['(', '[']) {
+        return original;
+    }
+    let mut out = String::with_capacity(original.len());
+    let mut paren_depth: usize = 0;
+    let mut bracket_depth: usize = 0;
+    for ch in original.chars() {
+        match ch {
+            '(' => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    out.push(' ');
+                }
+                paren_depth += 1;
+            }
+            '[' => {
+                if paren_depth == 0 && bracket_depth == 0 {
+                    out.push(' ');
+                }
+                bracket_depth += 1;
+            }
+            ')' => {
+                if paren_depth > 0 {
+                    paren_depth -= 1;
+                } else if bracket_depth == 0 {
+                    out.push(ch);
+                }
+            }
+            ']' => {
+                if bracket_depth > 0 {
+                    bracket_depth -= 1;
+                } else if paren_depth == 0 {
+                    out.push(ch);
+                }
+            }
+            _ if paren_depth == 0 && bracket_depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let collapsed = collapse_spaces(&out);
+    let cleaned = collapsed.trim_matches(|c: char| c == '-' || c == '|' || c.is_whitespace());
+    if cleaned.is_empty() {
+        original
+    } else {
+        cleaned.to_string()
+    }
+}
+
 fn collapse_spaces(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev_space = true;
@@ -337,9 +405,7 @@ fn normalize_match_text(s: &str) -> String {
     out
 }
 
-fn title_matches(target_title: &str, cand_title: &str) -> bool {
-    let target = normalize_match_text(&sanitize_title(target_title));
-    let cand = normalize_match_text(&sanitize_title(cand_title));
+fn normalized_title_pair_matches(target: &str, cand: &str) -> bool {
     if target.is_empty() || cand.is_empty() {
         return false;
     }
@@ -348,7 +414,7 @@ fn title_matches(target_title: &str, cand_title: &str) -> bool {
     }
     if cand.chars().count() >= 3
         && target.chars().count() >= 3
-        && (cand.contains(&target) || target.contains(&cand))
+        && (cand.contains(target) || target.contains(cand))
     {
         return true;
     }
@@ -364,13 +430,40 @@ fn title_matches(target_title: &str, cand_title: &str) -> bool {
     !tokens.is_empty() && tokens.iter().all(|tok| cand.contains(tok))
 }
 
+fn title_matches(target_title: &str, cand_title: &str) -> bool {
+    let target_clean = sanitize_title(target_title);
+    let cand_clean = sanitize_title(cand_title);
+    if normalized_title_pair_matches(
+        &normalize_match_text(&target_clean),
+        &normalize_match_text(&cand_clean),
+    ) {
+        return true;
+    }
+    normalized_title_pair_matches(
+        &normalize_match_text(&strip_version_tags(&target_clean)),
+        &normalize_match_text(&strip_version_tags(&cand_clean)),
+    )
+}
+
 fn artist_matches(target_artist: &str, cand_artist: &str) -> bool {
-    let target = normalize_match_text(&sanitize_artist(target_artist));
+    let target_clean = sanitize_artist(target_artist);
+    let target = normalize_match_text(&target_clean);
     if target.is_empty() {
         return true;
     }
-    let cand = normalize_match_text(&sanitize_artist(cand_artist));
-    !cand.is_empty() && (cand == target || cand.contains(&target) || target.contains(&cand))
+    let cand_clean = sanitize_artist(cand_artist);
+    let cand = normalize_match_text(&cand_clean);
+    if cand.is_empty() {
+        return false;
+    }
+    if cand == target || cand.contains(&target) || target.contains(&cand) {
+        return true;
+    }
+    let target_p = normalize_match_text(extract_primary_artist(&target_clean));
+    let cand_p = normalize_match_text(extract_primary_artist(&cand_clean));
+    !target_p.is_empty()
+        && !cand_p.is_empty()
+        && (cand_p == target_p || cand_p.contains(&target_p) || target_p.contains(&cand_p))
 }
 
 fn extract_lyrics_content(
@@ -390,6 +483,30 @@ fn extract_lyrics_content(
     if let Some(plain) = plain_lyrics {
         if let Some(first_line) = plain.lines().map(str::trim).find(|l| !l.is_empty()) {
             return Some(LyricsContent::Plain(first_line.to_string()));
+        }
+    }
+    None
+}
+
+fn extract_plain_fallback_content(
+    synced_lyrics: Option<&str>,
+    plain_lyrics: Option<&str>,
+    instrumental: Option<bool>,
+) -> Option<LyricsContent> {
+    if instrumental == Some(true) {
+        return Some(LyricsContent::Plain("♪ Instrumental".to_string()));
+    }
+    if let Some(plain) = plain_lyrics {
+        if let Some(first_line) = plain.lines().map(str::trim).find(|l| !l.is_empty()) {
+            return Some(LyricsContent::Plain(first_line.to_string()));
+        }
+    }
+    if let Some(synced) = synced_lyrics {
+        if let Some((_, first_line)) = parse_lrc(synced)
+            .into_iter()
+            .find(|(_, line)| !line.trim().is_empty())
+        {
+            return Some(LyricsContent::Plain(first_line));
         }
     }
     None
@@ -445,17 +562,29 @@ pub fn select_best_search_candidate_pairs(
         let Some(ref cand_title) = item.track_name else {
             continue;
         };
-        let Some(content) = extract_lyrics_content(
-            item.synced_lyrics.as_deref(),
-            item.plain_lyrics.as_deref(),
-            item.instrumental,
-        ) else {
-            continue;
-        };
         let dur_diff = item
             .duration
             .filter(|d| d.is_finite() && *d > 0.0)
             .map(|secs| ((secs * 1_000.0).round() as u64).abs_diff(target_duration_ms));
+        let duration_too_far =
+            target_duration_ms > 0 && dur_diff.is_some_and(|d| d > MAX_DURATION_DIFF_MS);
+        // Degrade >20s matches to plain text so out-of-sync timestamps never drift on remixes.
+        let content_opt = if duration_too_far {
+            extract_plain_fallback_content(
+                item.synced_lyrics.as_deref(),
+                item.plain_lyrics.as_deref(),
+                item.instrumental,
+            )
+        } else {
+            extract_lyrics_content(
+                item.synced_lyrics.as_deref(),
+                item.plain_lyrics.as_deref(),
+                item.instrumental,
+            )
+        };
+        let Some(content) = content_opt else {
+            continue;
+        };
         let extreme_dur_penalty =
             if target_duration_ms == 0 || dur_diff.is_some_and(|d| d <= MAX_DURATION_DIFF_MS) {
                 0u8
@@ -477,6 +606,9 @@ pub fn select_best_search_candidate_pairs(
                     .is_some_and(|a| artist_matches(target_artist, a))
                     && !target_artist.trim().is_empty(),
             );
+            if duration_too_far && artist_mismatch == 1 {
+                continue;
+            }
             let rank = (
                 extreme_dur_penalty,
                 is_not_synced,
@@ -889,27 +1021,28 @@ impl LyricsState {
                         }
                     }
 
-                    // Final fallback: free-text ?q= search (omit noisy channel artist when title was split).
+                    let primary_artist = extract_primary_artist(&artist);
+                    let base_title = strip_version_tags(&title);
+                    let normalized_changed = primary_artist != artist || base_title != title;
+                    let mut last_err: Option<String> = None;
+
+                    // Existing free-text fallback for fan-upload split titles (omit noisy channel artist).
                     if matches!(found, LyricsContent::NotFound) {
-                        if cancel_worker.load(Ordering::Relaxed) {
-                            return;
-                        }
-                        let s2_url = if split.is_some() {
-                            build_lrclib_search_query_url("", &title)
-                        } else {
-                            build_lrclib_search_query_url(&artist, &title)
-                        };
-                        match http_request(
-                            "GET",
-                            &s2_url,
-                            &headers,
-                            None,
-                            HttpTimeouts::LYRICS,
-                            &cancel_worker,
-                        ) {
-                            Ok(sr) if sr.status == 200 => {
-                                if let Some((ref left, ref right)) = split {
-                                    select_best_search_candidate_pairs(
+                        if let Some((ref left, ref right)) = split {
+                            if cancel_worker.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            let s2_url = build_lrclib_search_query_url("", &title);
+                            match http_request(
+                                "GET",
+                                &s2_url,
+                                &headers,
+                                None,
+                                HttpTimeouts::LYRICS,
+                                &cancel_worker,
+                            ) {
+                                Ok(sr) if sr.status == 200 => {
+                                    if let Ok(c) = select_best_search_candidate_pairs(
                                         &sr.body,
                                         &[
                                             (right.as_str(), left.as_str()),
@@ -917,22 +1050,83 @@ impl LyricsState {
                                             (title.as_str(), ""),
                                         ],
                                         target_duration_ms,
-                                    )
-                                } else {
-                                    select_best_search_candidate(
-                                        &sr.body,
-                                        &title,
-                                        &artist,
-                                        target_duration_ms,
-                                    )
+                                    ) {
+                                        found = c;
+                                    }
+                                }
+                                Ok(sr) if sr.status == 404 => {}
+                                Ok(sr) => last_err = Some(format!("LRCLIB HTTP {}", sr.status)),
+                                Err(e) => last_err = Some(e),
+                            }
+                        }
+                    }
+
+                    // Structured search with normalized primary artist + base title (collaborations/remixes).
+                    if matches!(found, LyricsContent::NotFound)
+                        && normalized_changed
+                        && !primary_artist.is_empty()
+                    {
+                        if cancel_worker.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let norm_s_url =
+                            build_lrclib_search_structured_url(primary_artist, &base_title);
+                        match http_request(
+                            "GET",
+                            &norm_s_url,
+                            &headers,
+                            None,
+                            HttpTimeouts::LYRICS,
+                            &cancel_worker,
+                        ) {
+                            Ok(sr) if sr.status == 200 => {
+                                if let Ok(c) = select_best_search_candidate(
+                                    &sr.body,
+                                    &base_title,
+                                    primary_artist,
+                                    target_duration_ms,
+                                ) {
+                                    found = c;
                                 }
                             }
+                            Ok(sr) if sr.status == 404 => {}
+                            Ok(sr) => last_err = Some(format!("LRCLIB HTTP {}", sr.status)),
+                            Err(e) => last_err = Some(e),
+                        }
+                    }
+
+                    // Final free-text ?q= search using normalized primary artist + base title.
+                    if matches!(found, LyricsContent::NotFound)
+                        && (split.is_none() || normalized_changed)
+                    {
+                        if cancel_worker.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let norm_q_url = build_lrclib_search_query_url(primary_artist, &base_title);
+                        match http_request(
+                            "GET",
+                            &norm_q_url,
+                            &headers,
+                            None,
+                            HttpTimeouts::LYRICS,
+                            &cancel_worker,
+                        ) {
+                            Ok(sr) if sr.status == 200 => select_best_search_candidate(
+                                &sr.body,
+                                &base_title,
+                                primary_artist,
+                                target_duration_ms,
+                            ),
                             Ok(sr) if sr.status == 404 => Ok(LyricsContent::NotFound),
                             Ok(sr) => Err(format!("LRCLIB HTTP {}", sr.status)),
                             Err(e) => Err(e),
                         }
-                    } else {
+                    } else if !matches!(found, LyricsContent::NotFound) {
                         Ok(found)
+                    } else if let Some(e) = last_err {
+                        Err(e)
+                    } else {
+                        Ok(LyricsContent::NotFound)
                     }
                 }
                 Ok(resp) => Err(format!("LRCLIB HTTP {}", resp.status)),
@@ -1252,6 +1446,110 @@ plain text without brackets";
             )
             .unwrap(),
             LyricsContent::Synced(vec![(10_000, "Talk to me".to_string())])
+        );
+    }
+
+    #[test]
+    fn extract_primary_artist_splits_collab_separators_case_insensitively() {
+        assert_eq!(
+            extract_primary_artist("Shakira, Burna Boy & SPINALL"),
+            "Shakira"
+        );
+        assert_eq!(extract_primary_artist("A & B, C"), "A");
+        assert_eq!(extract_primary_artist("Artist FEAT. Guest"), "Artist");
+        assert_eq!(extract_primary_artist("Artist ft. Guest"), "Artist");
+        assert_eq!(extract_primary_artist("Artist Featuring Guest"), "Artist");
+        assert_eq!(extract_primary_artist("Artist WITH Guest"), "Artist");
+        assert_eq!(extract_primary_artist("Artist X Guest"), "Artist");
+        assert_eq!(extract_primary_artist("Lil Nas X"), "Lil Nas X");
+        assert_eq!(
+            extract_primary_artist("L'Impératrice & Friends"),
+            "L'Impératrice"
+        );
+        assert_eq!(extract_primary_artist("   "), "");
+        assert_eq!(extract_primary_artist(", Leading"), ", Leading");
+    }
+
+    #[test]
+    fn strip_version_tags_removes_parenthetical_and_bracket_suffixes() {
+        assert_eq!(strip_version_tags("Dai Dai (SPINALL Remix)"), "Dai Dai");
+        assert_eq!(strip_version_tags("Song (feat. X)"), "Song");
+        assert_eq!(strip_version_tags("Song [Live]"), "Song");
+        assert_eq!(strip_version_tags("Song (Acoustic)"), "Song");
+        assert_eq!(
+            strip_version_tags("Song (Live (Remastered)) [Deluxe]"),
+            "Song"
+        );
+        assert_eq!(strip_version_tags("Track - (Acoustic)"), "Track");
+        assert_eq!(strip_version_tags("(Everything I Do)"), "(Everything I Do)");
+        assert_eq!(strip_version_tags("Plain Title"), "Plain Title");
+    }
+
+    #[test]
+    fn collaboration_and_remix_fallback_scoring() {
+        let primary_artist = extract_primary_artist("Shakira, Burna Boy & SPINALL");
+        let base_title = strip_version_tags("Dai Dai (SPINALL Remix)");
+        assert_eq!(primary_artist, "Shakira");
+        assert_eq!(base_title, "Dai Dai");
+
+        // Base track within 20s with syncedLyrics returns Synced.
+        let synced_base = br#"[
+            {"trackName":"Dai Dai","artistName":"Shakira","duration":185.0,"syncedLyrics":"[00:04.00]Dai dai rhythm"}
+        ]"#;
+        assert_eq!(
+            select_best_search_candidate(
+                synced_base,
+                "Dai Dai (SPINALL Remix)",
+                "Shakira, Burna Boy & SPINALL",
+                190_000
+            )
+            .unwrap(),
+            LyricsContent::Synced(vec![(4_000, "Dai dai rhythm".to_string())])
+        );
+
+        // Plain-only base track returns Plain instead of NotFound.
+        let plain_base = br#"[
+            {"trackName":"Dai Dai","artistName":"Shakira","duration":185.0,"plainLyrics":"\nDai dai plain line\nSecond"}
+        ]"#;
+        assert_eq!(
+            select_best_search_candidate(plain_base, &base_title, primary_artist, 190_000).unwrap(),
+            LyricsContent::Plain("Dai dai plain line".to_string())
+        );
+
+        // Duration diff > 20s with matching artist + base title degrades to Plain instead of NotFound or drifted Synced.
+        let far_base = br#"[
+            {"trackName":"Dai Dai","artistName":"Shakira","duration":240.0,"syncedLyrics":"[00:04.00]Synced line","plainLyrics":"Plain fallback line"}
+        ]"#;
+        assert_eq!(
+            select_best_search_candidate(far_base, &base_title, primary_artist, 190_000).unwrap(),
+            LyricsContent::Plain("Plain fallback line".to_string())
+        );
+
+        // Wrong-artist >20s candidate and unrelated song are rejected.
+        let reject_resp = br#"[
+            {"trackName":"Dai Dai","artistName":"Unrelated Artist","duration":240.0,"syncedLyrics":"[00:01.00]Wrong artist"},
+            {"trackName":"Hips Don't Lie","artistName":"Shakira","duration":190.0,"syncedLyrics":"[00:01.00]Wrong song"}
+        ]"#;
+        assert_eq!(
+            select_best_search_candidate(reject_resp, &base_title, primary_artist, 190_000)
+                .unwrap(),
+            LyricsContent::NotFound
+        );
+
+        // Remix candidate within 20s beats base track with >20s diff.
+        let mixed_resp = br#"[
+            {"trackName":"Dai Dai","artistName":"Shakira","duration":240.0,"syncedLyrics":"[00:04.00]Old base","plainLyrics":"Old plain"},
+            {"trackName":"Dai Dai (SPINALL Remix)","artistName":"Shakira","duration":192.0,"syncedLyrics":"[00:02.00]Exact remix"}
+        ]"#;
+        assert_eq!(
+            select_best_search_candidate(
+                mixed_resp,
+                "Dai Dai (SPINALL Remix)",
+                "Shakira, Burna Boy & SPINALL",
+                190_000
+            )
+            .unwrap(),
+            LyricsContent::Synced(vec![(2_000, "Exact remix".to_string())])
         );
     }
 }
