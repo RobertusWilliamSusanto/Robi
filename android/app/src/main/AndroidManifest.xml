@@ -47,6 +47,20 @@
             android:theme="@style/Theme.RobiLink.Transparent" />
 
         <activity
+            android:name=".ui.QuickNoteActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize"
+            android:theme="@style/Theme.RobiLink.Transparent" />
+
+        <activity
+            android:name=".ui.FilePickBridgeActivity"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:noHistory="true"
+            android:theme="@style/Theme.RobiLink.Transparent" />
+
+        <activity
             android:name=".ui.ShareReceiveActivity"
             android:excludeFromRecents="true"
             android:exported="true"

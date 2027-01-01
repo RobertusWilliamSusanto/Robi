@@ -14,6 +14,7 @@ import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -28,6 +29,8 @@ import android.widget.Toast
 import dev.robi.link.crypto.KeystoreVault
 import dev.robi.link.net.LinkClient
 import dev.robi.link.ui.ClipboardBridgeActivity
+import dev.robi.link.ui.FilePickBridgeActivity
+import dev.robi.link.ui.QuickNoteActivity
 import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -46,10 +49,12 @@ class IslandOverlayService : Service() {
     private var screenOn = true
     private var isLandscape = false
     private var sleepy = false
+    private var lastCutoutClearancePx = 0
     private var mediaInfo: MediaInfo? = null
     private var currentTrackKey = ""
     private var currentLyrics: CachedLyrics? = null
     private var activeLyricLine = ""
+    private var chargingPeekText = ""
     private var fetchCancelled = AtomicBoolean(false)
 
     // Mini Pomodoro monotonic state.
@@ -91,17 +96,32 @@ class IslandOverlayService : Service() {
         }
     }
 
+    private val chargingRevertRunnable = Runnable {
+        chargingPeekText = ""
+        if (mode != IslandMode.EXPANDED) {
+            mode = restMode()
+            applyPositionAndSize(mode)
+        }
+        pushRenderState(animateMorph = true)
+        syncTimers()
+    }
+
     private val screenReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             when (intent?.action) {
                 Intent.ACTION_SCREEN_OFF -> {
                     screenOn = false
+                    mainHandler.removeCallbacks(chargingRevertRunnable)
+                    chargingPeekText = ""
                     stopAllTicks()
                     overlayView.cancelAnimations()
                 }
                 Intent.ACTION_SCREEN_ON -> {
                     screenOn = true
                     syncTimers()
+                }
+                Intent.ACTION_POWER_CONNECTED -> {
+                    onPowerConnected()
                 }
             }
         }
@@ -126,9 +146,17 @@ class IslandOverlayService : Service() {
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         overlayView = IslandCanvasView(this, ::handleIslandAction)
 
+        val (screenW, _, cutoutClearance) = measureDisplayMetrics()
+        lastCutoutClearancePx = cutoutClearance
+        val (initW, initH) = overlayView.currentTargetSizePx(
+            IslandMode.COLLAPSED,
+            config.scalePct,
+            screenW,
+            cutoutClearance,
+        )
         layoutParams = WindowManager.LayoutParams(
-            overlayView.currentTargetSizePx(IslandMode.COLLAPSED, config.scalePct).first,
-            overlayView.currentTargetSizePx(IslandMode.COLLAPSED, config.scalePct).second,
+            initW,
+            initH,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
             BASE_WINDOW_FLAGS,
             PixelFormat.TRANSLUCENT,
@@ -148,6 +176,7 @@ class IslandOverlayService : Service() {
             IntentFilter().apply {
                 addAction(Intent.ACTION_SCREEN_OFF)
                 addAction(Intent.ACTION_SCREEN_ON)
+                addAction(Intent.ACTION_POWER_CONNECTED)
             },
         )
 
@@ -257,15 +286,31 @@ class IslandOverlayService : Service() {
         }
     }
 
-    private fun applyPositionAndSize(targetMode: IslandMode) {
-        val (w, h) = overlayView.currentTargetSizePx(targetMode, config.scalePct)
+    private fun measureDisplayMetrics(): Triple<Int, Int, Int> {
         val density = resources.displayMetrics.density
-        val baseTop = if (Build.VERSION.SDK_INT >= 30) {
-            val cutout = windowManager.currentWindowMetrics.windowInsets.displayCutout
-            cutout?.boundingRects?.firstOrNull()?.top ?: (6f * density).toInt()
-        } else {
-            (6f * density).toInt()
+        if (Build.VERSION.SDK_INT >= 30) {
+            val metrics = windowManager.currentWindowMetrics
+            val screenW = metrics.bounds.width()
+            val cutout = metrics.windowInsets.displayCutout
+            val rect = cutout?.boundingRects?.firstOrNull()
+            val baseTop = rect?.top ?: (6f * density).toInt()
+            val safeTop = cutout?.safeInsetTop ?: 0
+            val rawClearance = maxOf(safeTop - baseTop, rect?.height() ?: 0)
+            val clearance = if (rawClearance > 0) {
+                rawClearance.coerceIn((26f * density).toInt(), (44f * density).toInt())
+            } else {
+                (28f * density).toInt()
+            }
+            return Triple(screenW, baseTop, clearance)
         }
+        return Triple(resources.displayMetrics.widthPixels, (6f * density).toInt(), (28f * density).toInt())
+    }
+
+    private fun applyPositionAndSize(targetMode: IslandMode) {
+        val density = resources.displayMetrics.density
+        val (screenW, baseTop, cutoutClearance) = measureDisplayMetrics()
+        lastCutoutClearancePx = cutoutClearance
+        val (w, h) = overlayView.currentTargetSizePx(targetMode, config.scalePct, screenW, cutoutClearance)
         layoutParams.width = w
         layoutParams.height = h
         layoutParams.flags = if (targetMode == IslandMode.EXPANDED) {
@@ -308,6 +353,28 @@ class IslandOverlayService : Service() {
                 )
             }
             IslandAction.LINK_PULL_CLIP -> pullClipboardViaLink()
+            IslandAction.OPEN_NOTES -> {
+                mode = restMode()
+                applyPositionAndSize(mode)
+                pushRenderState(animateMorph = true)
+                syncTimers()
+                startActivity(
+                    Intent(this, QuickNoteActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    },
+                )
+            }
+            IslandAction.SEND_FILE -> {
+                mode = restMode()
+                applyPositionAndSize(mode)
+                pushRenderState(animateMorph = true)
+                syncTimers()
+                startActivity(
+                    Intent(this, FilePickBridgeActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    },
+                )
+            }
             IslandAction.POMO_TOGGLE -> togglePomodoro()
             IslandAction.POMO_RESET -> resetPomodoro()
         }
@@ -439,16 +506,45 @@ class IslandOverlayService : Service() {
         pushRenderState(animateMorph = false)
     }
 
+    private fun readBatteryPct(): Int {
+        val bm = getSystemService(BATTERY_SERVICE) as BatteryManager
+        val cap = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+        if (cap in 0..100) return cap
+        val sticky = registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+        val level = sticky?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
+        val scale = sticky?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
+        return if (level >= 0 && scale > 0) ((level * 100) / scale).coerceIn(0, 100) else 0
+    }
+
+    private fun onPowerConnected() {
+        if (!screenOn || isLandscape) return
+        sleepy = false
+        val pct = readBatteryPct()
+        chargingPeekText = "Charging • $pct%"
+        mainHandler.removeCallbacks(chargingRevertRunnable)
+        if (mode != IslandMode.EXPANDED) {
+            mode = IslandMode.LYRICS_PILL
+            applyPositionAndSize(mode)
+        }
+        pushRenderState(animateMorph = true)
+        mainHandler.postDelayed(chargingRevertRunnable, CHARGING_PEEK_MS)
+    }
+
     private fun restMode(): IslandMode =
-        if (mediaInfo?.isPlaying == true) IslandMode.LYRICS_PILL else IslandMode.COLLAPSED
+        if (mediaInfo?.isPlaying == true || chargingPeekText.isNotEmpty()) {
+            IslandMode.LYRICS_PILL
+        } else {
+            IslandMode.COLLAPSED
+        }
 
     private fun shouldRunLyricTick(): Boolean =
-        screenOn && !isLandscape && mediaInfo?.isPlaying == true && currentLyrics is CachedLyrics.Synced && mode != IslandMode.EXPANDED
+        screenOn && !isLandscape && chargingPeekText.isEmpty() && mediaInfo?.isPlaying == true && currentLyrics is CachedLyrics.Synced && mode != IslandMode.EXPANDED
 
     private fun stopAllTicks() {
         mainHandler.removeCallbacks(lyricTick)
         mainHandler.removeCallbacks(pomoUiTick)
         mainHandler.removeCallbacks(sleepRunnable)
+        mainHandler.removeCallbacks(chargingRevertRunnable)
     }
 
     private fun syncTimers() {
@@ -488,11 +584,13 @@ class IslandOverlayService : Service() {
                 trackArtist = mediaInfo?.artist.orEmpty(),
                 isPlaying = mediaInfo?.isPlaying == true,
                 lyricLine = activeLyricLine,
+                chargingPeekText = chargingPeekText,
                 pomoText = formatPomo(
                     if (pomoRunning) (pomoDeadlineMs - now).coerceAtLeast(0L) else pomoRemainingMs,
                 ),
                 pomoRunning = pomoRunning,
                 scalePct = config.scalePct,
+                cutoutClearancePx = lastCutoutClearancePx,
             ),
             animateMorph = animateMorph,
         )
@@ -510,11 +608,12 @@ class IslandOverlayService : Service() {
         private const val NOTIF_ID = 4002
         private const val LYRIC_TICK_MS = 250L
         private const val SLEEP_DELAY_MS = 10_000L
+        private const val CHARGING_PEEK_MS = 3_000L
         private const val POMO_DURATION_MS = 25L * 60L * 1000L
         private const val BASE_WINDOW_FLAGS =
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
 
         @Volatile
         var isRunning: Boolean = false
