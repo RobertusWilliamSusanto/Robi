@@ -26,6 +26,7 @@ Enable only the exact features listed below to keep compile times fast and binar
 | Storage, Clipboard, Audio & Autostart | `MoveFileExW`, `OpenClipboard`, `SetClipboardData`, `ShellExecuteW`, `PlaySoundW`, `RegOpenKeyExW`, `RegSetValueExW`, `RegDeleteValueW` | `Win32_Storage_FileSystem`, `Win32_System_DataExchange`, `Win32_Media_Audio`, `Win32_System_Registry` |
 | Gaming Mode (Notification Peek, Stage 3) | `UserNotificationListener`, `UserNotification`, `NotificationBinding`, `AdaptiveNotificationText`, `KnownNotificationBindings`, `AppInfo`, `AppDisplayInfo`, `TypedEventHandler` | `UI_Notifications_Management`, `ApplicationModel`, `Foundation_Collections` (Stage 2 adds zero crate features) |
 | Synced Lyrics (SMTC) | `GlobalSystemMediaTransportControlsSessionManager`, `GlobalSystemMediaTransportControlsSession`, `CurrentSessionChanged`, `MediaPropertiesChanged`, `PlaybackInfoChanged`, `TimelinePropertiesChanged` | `Media_Control` |
+| Robi Link (LAN Companion) | `BCryptGenRandom`, `AddClipboardFormatListener`, `RemoveClipboardFormatListener`, `GetClipboardData`, `GetClipboardSequenceNumber`, `RegisterClipboardFormatW`, `IsClipboardFormatAvailable`, `SHGetKnownFolderPath`, `IFileOpenDialog` | Zero new features (reuses `Win32_Security_Cryptography`, `Win32_System_DataExchange`, `Win32_System_Memory`, `Win32_UI_Shell`, `Win32_System_Com`, `Win32_Storage_FileSystem`) |
 
 For OS version detection (`RtlGetVersion`), call `ntdll.dll` directly via a minimal `extern "system"` declaration so no extra crate is needed.
 

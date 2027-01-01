@@ -29,8 +29,22 @@ use self::views::pomodoro::PomodoroHitZones;
 use self::views::quick_controls::QuickHitZones;
 use self::views::{draw_text, rgba, DipRect};
 use crate::modules::updater::UpdateAction;
-use crate::state::{AppMode, AppState, HoverTarget, Tab};
+use crate::state::{AppMode, AppState, HoverTarget, LinkModalAction, PairingModalData, Tab};
 use crate::win32::RobiError;
+
+pub struct LinkModalZones {
+    pub copy_btn: DipRect,
+    pub cancel_btn: DipRect,
+}
+
+impl LinkModalZones {
+    pub fn compute() -> Self {
+        Self {
+            copy_btn: DipRect::new(222.0, 212.0, 84.0, 28.0),
+            cancel_btn: DipRect::new(314.0, 212.0, 74.0, 28.0),
+        }
+    }
+}
 
 pub struct UpdateBannerZones {
     pub bar: DipRect,
@@ -119,6 +133,19 @@ impl ExpandedHitZones {
     }
 
     pub fn hit_test(&self, state: &AppState, x_dip: f32, y_dip: f32) -> HoverTarget {
+        if state.link.pairing_modal.is_some() {
+            let zones = LinkModalZones::compute();
+            if zones.copy_btn.contains(x_dip, y_dip) {
+                return HoverTarget::LinkModal(LinkModalAction::CopyUri);
+            }
+            if zones.cancel_btn.contains(x_dip, y_dip) {
+                return HoverTarget::LinkModal(LinkModalAction::Cancel);
+            }
+            if self.collapse_btn.contains(x_dip, y_dip) {
+                return HoverTarget::CollapseBtn;
+            }
+            return HoverTarget::None;
+        }
         if state.mode == AppMode::Expanded
             && state
                 .updater
@@ -655,6 +682,11 @@ impl Renderer {
             None,
         );
 
+        if let Some(ref modal) = state.link.pairing_modal {
+            self.draw_link_pairing_modal(ctx, modal, state.hover, alpha);
+            return;
+        }
+
         match state.active_tab {
             Tab::Focus => {
                 let hov = match state.hover {
@@ -859,6 +891,113 @@ impl Renderer {
                 &self.formats.caption,
             );
         }
+    }
+
+    unsafe fn draw_link_pairing_modal(
+        &self,
+        ctx: &windows::Win32::Graphics::Direct2D::ID2D1DeviceContext,
+        modal: &PairingModalData,
+        hover: HoverTarget,
+        alpha: f32,
+    ) {
+        let zones = LinkModalZones::compute();
+        let card = DipRect::new(14.0, 66.0, EXPANDED_W_DIP - 28.0, 212.0);
+        self.brush.SetColor(&rgba(255, 255, 255, 0.04 * alpha));
+        ctx.FillRoundedRectangle(&card.to_rounded(12.0), &self.brush);
+
+        // Crisp white quiet zone around pure black QR modules for reliable phone scanning.
+        let qr_box_size = 172.0_f32;
+        let qr_box = DipRect::new(28.0, 84.0, qr_box_size, qr_box_size);
+        self.brush.SetColor(&rgba(255, 255, 255, alpha));
+        ctx.FillRoundedRectangle(&qr_box.to_rounded(8.0), &self.brush);
+
+        if modal.qr_size > 0 && modal.qr_modules.len() == modal.qr_size * modal.qr_size {
+            let quiet = 10.0_f32;
+            let cell = (qr_box_size - quiet * 2.0) / modal.qr_size as f32;
+            self.brush.SetColor(&rgba(0, 0, 0, alpha));
+            for y in 0..modal.qr_size {
+                for x in 0..modal.qr_size {
+                    if modal.qr_modules[y * modal.qr_size + x] {
+                        let r = windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F {
+                            left: qr_box.left + quiet + x as f32 * cell,
+                            top: qr_box.top + quiet + y as f32 * cell,
+                            right: qr_box.left + quiet + (x + 1) as f32 * cell + 0.15,
+                            bottom: qr_box.top + quiet + (y + 1) as f32 * cell + 0.15,
+                        };
+                        ctx.FillRectangle(&r, &self.brush);
+                    }
+                }
+            }
+        }
+
+        self.brush.SetColor(&rgba(244, 244, 246, alpha));
+        draw_text(
+            ctx,
+            &self.brush,
+            "Pair Android (Robi Link)",
+            DipRect::new(222.0, 86.0, 170.0, 24.0),
+            &self.formats.heading,
+        );
+        self.brush.SetColor(&rgba(168, 168, 179, alpha));
+        draw_text(
+            ctx,
+            &self.brush,
+            &modal.endpoint,
+            DipRect::new(222.0, 118.0, 170.0, 20.0),
+            &self.formats.body,
+        );
+        draw_text(
+            ctx,
+            &self.brush,
+            &format!("Key FP: {}", modal.fingerprint),
+            DipRect::new(222.0, 142.0, 170.0, 20.0),
+            &self.formats.caption,
+        );
+        draw_text(
+            ctx,
+            &self.brush,
+            "Expires in 120s. LAN only.",
+            DipRect::new(222.0, 168.0, 170.0, 20.0),
+            &self.formats.caption,
+        );
+
+        let copy_hov = hover == HoverTarget::LinkModal(LinkModalAction::CopyUri);
+        self.brush.SetColor(&rgba(
+            0x4F,
+            0x9C,
+            0xF9,
+            if copy_hov { 0.36 * alpha } else { 0.24 * alpha },
+        ));
+        ctx.FillRoundedRectangle(&zones.copy_btn.to_rounded(7.0), &self.brush);
+        self.brush.SetColor(&rgba(244, 244, 246, alpha));
+        draw_text(
+            ctx,
+            &self.brush,
+            "Copy URI",
+            zones.copy_btn,
+            &self.formats.caption_center,
+        );
+
+        let cancel_hov = hover == HoverTarget::LinkModal(LinkModalAction::Cancel);
+        self.brush.SetColor(&rgba(
+            255,
+            255,
+            255,
+            if cancel_hov {
+                0.16 * alpha
+            } else {
+                0.08 * alpha
+            },
+        ));
+        ctx.FillRoundedRectangle(&zones.cancel_btn.to_rounded(7.0), &self.brush);
+        self.brush.SetColor(&rgba(244, 244, 246, alpha));
+        draw_text(
+            ctx,
+            &self.brush,
+            "Cancel",
+            zones.cancel_btn,
+            &self.formats.caption_center,
+        );
     }
 }
 

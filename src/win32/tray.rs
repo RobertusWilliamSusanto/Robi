@@ -40,6 +40,12 @@ pub const IDM_OPEN_UPDATE: u32 = 1013;
 pub const IDM_TOGGLE_LYRICS: u32 = 1014;
 pub const IDM_FONT_PRESET_BASE: u32 = 1020;
 pub const IDM_FONT_CUSTOM_INFO: u32 = 1029;
+pub const IDM_LINK_TOGGLE: u32 = 1030;
+pub const IDM_LINK_PAIR: u32 = 1031;
+pub const IDM_LINK_PUSH_CLIP: u32 = 1032;
+pub const IDM_LINK_AUTO_PUSH: u32 = 1033;
+pub const IDM_LINK_UNPAIR: u32 = 1034;
+pub const IDM_LINK_SEND_FILE: u32 = 1035;
 
 const TRAY_ICON_ID: u32 = 1;
 
@@ -62,6 +68,10 @@ pub struct TrayMenuState<'a> {
     pub autostart_enabled: bool,
     pub active_font: &'a str,
     pub available_update_tag: Option<&'a str>,
+    pub link_enabled: bool,
+    pub link_paired: bool,
+    pub link_auto_push: bool,
+    pub link_peer_connected: bool,
 }
 
 impl TrayIcon {
@@ -146,6 +156,17 @@ impl TrayIcon {
         let notify_settings_label = wide_null("Notification Peek: Open Privacy Settings");
         let lyrics_label = wide_null("Synced Lyrics");
         let font_label = wide_null("Font");
+        let link_label = wide_null("Robi Link (LAN)");
+        let link_toggle_label = wide_null(if st.link_enabled {
+            "Disable Robi Link"
+        } else {
+            "Enable Robi Link"
+        });
+        let link_pair_label = wide_null("Pair Phone (QR)");
+        let link_push_label = wide_null("Push Clipboard to Phone");
+        let link_send_file_label = wide_null("Send File to Phone...");
+        let link_auto_label = wide_null("Auto-push Clipboard");
+        let link_unpair_label = wide_null("Unpair Phone");
         let autostart_label = wide_null("Start with Windows");
         let update_open_label = st
             .available_update_tag
@@ -221,6 +242,69 @@ impl TrayIcon {
                 IDM_TOGGLE_LYRICS as usize,
                 PCWSTR(lyrics_label.as_ptr()),
             );
+            // Robi Link submenu; disarm only after AppendMenuW(MF_POPUP) succeeds.
+            if let Ok(link_raw) = CreatePopupMenu() {
+                let mut link_menu = OwnedHmenu::new(link_raw);
+                let _ = AppendMenuW(
+                    link_menu.raw(),
+                    chk(st.link_enabled),
+                    IDM_LINK_TOGGLE as usize,
+                    PCWSTR(link_toggle_label.as_ptr()),
+                );
+                let _ = AppendMenuW(
+                    link_menu.raw(),
+                    MF_STRING,
+                    IDM_LINK_PAIR as usize,
+                    PCWSTR(link_pair_label.as_ptr()),
+                );
+                let push_flags = if st.link_enabled && st.link_paired {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                let _ = AppendMenuW(
+                    link_menu.raw(),
+                    push_flags,
+                    IDM_LINK_PUSH_CLIP as usize,
+                    PCWSTR(link_push_label.as_ptr()),
+                );
+                let file_flags = if st.link_enabled && st.link_paired && st.link_peer_connected {
+                    MF_STRING
+                } else {
+                    MF_STRING | MF_GRAYED
+                };
+                let _ = AppendMenuW(
+                    link_menu.raw(),
+                    file_flags,
+                    IDM_LINK_SEND_FILE as usize,
+                    PCWSTR(link_send_file_label.as_ptr()),
+                );
+                let _ = AppendMenuW(
+                    link_menu.raw(),
+                    chk(st.link_auto_push),
+                    IDM_LINK_AUTO_PUSH as usize,
+                    PCWSTR(link_auto_label.as_ptr()),
+                );
+                if st.link_paired {
+                    let _ = AppendMenuW(link_menu.raw(), MF_SEPARATOR, 0, None);
+                    let _ = AppendMenuW(
+                        link_menu.raw(),
+                        MF_STRING,
+                        IDM_LINK_UNPAIR as usize,
+                        PCWSTR(link_unpair_label.as_ptr()),
+                    );
+                }
+                if AppendMenuW(
+                    menu.raw(),
+                    MF_POPUP,
+                    link_menu.raw().0 as usize,
+                    PCWSTR(link_label.as_ptr()),
+                )
+                .is_ok()
+                {
+                    link_menu.disarm();
+                }
+            }
             let _ = AppendMenuW(
                 menu.raw(),
                 chk(st.autostart_enabled),

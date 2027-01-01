@@ -1,32 +1,42 @@
 use windows::core::PCWSTR;
 use windows::Win32::Security::Cryptography::{
-    CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
+    BCryptGenRandom, CryptProtectData, CryptUnprotectData, BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+    CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
 };
 
 use super::guards::DpapiBlob;
 use super::{wide_null, RobiError};
 
 const DPAPI_ENTROPY: &[u8] = b"Robi.GeminiKey.v1";
+pub const LINK_DPAPI_ENTROPY: &[u8] = b"Robi.LinkPsk.v1";
 
 pub fn protect_secret_b64(plaintext: &[u8]) -> Result<String, RobiError> {
+    protect_secret_b64_with_entropy(plaintext, DPAPI_ENTROPY, "Robi API Key")
+}
+
+pub fn protect_secret_b64_with_entropy(
+    plaintext: &[u8],
+    entropy: &[u8],
+    descr: &str,
+) -> Result<String, RobiError> {
     let mut in_copy = plaintext.to_vec();
     let in_blob = CRYPT_INTEGER_BLOB {
         cbData: in_copy.len() as u32,
         pbData: in_copy.as_mut_ptr(),
     };
-    let mut entropy_bytes = DPAPI_ENTROPY.to_vec();
+    let mut entropy_bytes = entropy.to_vec();
     let entropy_blob = CRYPT_INTEGER_BLOB {
         cbData: entropy_bytes.len() as u32,
         pbData: entropy_bytes.as_mut_ptr(),
     };
     let mut out_blob = CRYPT_INTEGER_BLOB::default();
-    let descr = wide_null("Robi API Key");
+    let descr_w = wide_null(descr);
 
     // SAFETY: Blobs reference valid stack-owned buffers for the duration of CryptProtectData.
     let res = unsafe {
         CryptProtectData(
             &in_blob,
-            PCWSTR(descr.as_ptr()),
+            PCWSTR(descr_w.as_ptr()),
             Some(&entropy_blob),
             None,
             None,
@@ -35,17 +45,31 @@ pub fn protect_secret_b64(plaintext: &[u8]) -> Result<String, RobiError> {
         )
     };
     volatile_zeroize(&mut in_copy);
+    volatile_zeroize(&mut entropy_bytes);
     res.map_err(|e| RobiError::from_hr("CryptProtectData", e))?;
 
     let guard = DpapiBlob::from_raw(out_blob.pbData, out_blob.cbData as usize);
     Ok(base64_encode(guard.as_bytes()))
 }
 
+pub fn fill_csprng(buf: &mut [u8]) -> Result<(), RobiError> {
+    if buf.is_empty() {
+        return Ok(());
+    }
+    // SAFETY: System-preferred RNG writes directly into valid mutable slice `buf`.
+    unsafe { BCryptGenRandom(None, buf, BCRYPT_USE_SYSTEM_PREFERRED_RNG) }
+        .ok()
+        .map_err(|e| RobiError::from_hr("BCryptGenRandom", e))
+}
+
 pub fn unprotect_secret_b64(b64: &str) -> Result<DpapiBlob, RobiError> {
     unprotect_secret_b64_with_entropy(b64, DPAPI_ENTROPY)
 }
 
-fn unprotect_secret_b64_with_entropy(b64: &str, entropy: &[u8]) -> Result<DpapiBlob, RobiError> {
+pub fn unprotect_secret_b64_with_entropy(
+    b64: &str,
+    entropy: &[u8],
+) -> Result<DpapiBlob, RobiError> {
     let mut raw = base64_decode(b64).map_err(|_| RobiError::Init("Invalid encrypted key data"))?;
     if raw.is_empty() {
         return Err(RobiError::Init("Empty encrypted key data"));
@@ -238,5 +262,26 @@ mod tests {
     fn dpapi_rejects_entropy_mismatch() {
         let encrypted = protect_secret_b64(b"AQ.DUMMY_TEST_KEY_NOT_REAL").unwrap();
         assert!(unprotect_secret_b64_with_entropy(&encrypted, b"Robi.WrongEntropy.v1").is_err());
+    }
+
+    #[test]
+    fn dpapi_link_entropy_isolated_from_gemini_entropy() {
+        let fake_psk = [0xA5u8; 32];
+        let encrypted =
+            protect_secret_b64_with_entropy(&fake_psk, LINK_DPAPI_ENTROPY, "Robi Link PSK")
+                .unwrap();
+        assert!(unprotect_secret_b64(&encrypted).is_err());
+        let decrypted = unprotect_secret_b64_with_entropy(&encrypted, LINK_DPAPI_ENTROPY).unwrap();
+        assert_eq!(decrypted.as_bytes(), &fake_psk);
+    }
+
+    #[test]
+    fn csprng_fills_nonzero_bytes() {
+        let mut a = [0u8; 32];
+        let mut b = [0u8; 32];
+        fill_csprng(&mut a).unwrap();
+        fill_csprng(&mut b).unwrap();
+        assert_ne!(a, [0u8; 32]);
+        assert_ne!(a, b);
     }
 }

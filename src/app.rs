@@ -19,6 +19,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use crate::modules::ai_translate::{AiMode, StatusTone, AI_STUDIO_URL};
 use crate::modules::currency::now_unix_secs;
 use crate::modules::gaming::{GamingEventOutcome, HudPosition};
+use crate::modules::link::protocol::{Psk256, MAX_CLIP_BYTES};
+use crate::modules::link::server::{LinkServerHandle, PAIR_TIMEOUT_MS};
+use crate::modules::link::{build_pairing_uri, discover_lan_ipv4, encode_qr_matrix};
 use crate::modules::lyrics::now_unix_ms;
 use crate::modules::pomodoro::{now_utc_secs, PomodoroEyeCue};
 use crate::modules::updater::{self, UpdateAction, UpdateCheckOutcome};
@@ -44,30 +47,40 @@ use crate::render::views::pomodoro::PomodoroAction;
 use crate::render::views::quick_controls::QuickAction;
 use crate::render::views::DipRect;
 use crate::render::Renderer;
-use crate::state::{AppMode, AppState, HoverTarget, Tab};
+use crate::state::{AppMode, AppState, HoverTarget, LinkModalAction, PairingModalData, Tab};
 use crate::storage::config;
 use crate::win32::audio::play_notification_chime;
 use crate::win32::autostart;
+use crate::win32::clipboard::{
+    clipboard_sequence_number, read_text_from_clipboard, should_ignore_clipboard_update,
+    should_skip_sensitive_clipboard,
+};
+use crate::win32::dpapi::{
+    fill_csprng, unprotect_secret_b64_with_entropy, volatile_zeroize, LINK_DPAPI_ENTROPY,
+};
 use crate::win32::edit_ctrl::{EditMode, EditPopup};
 use crate::win32::fullscreen::{
     clear_fullscreen_check_pending, is_fullscreen_active, FullscreenHook,
 };
+use crate::win32::guards::ClipboardListenerGuard;
 use crate::win32::hotkey::{HotkeyAction, HotkeyManager};
 use crate::win32::tray::{
     TrayIcon, TrayMenuState, IDM_CHECK_UPDATES, IDM_EXIT, IDM_FONT_PRESET_BASE, IDM_IDLE_AUTOHIDE,
-    IDM_IDLE_COMPACT, IDM_IDLE_HAIRLINE, IDM_OPEN_NOTIFY_SETTINGS, IDM_OPEN_UPDATE,
-    IDM_TOGGLE_AUTOSTART, IDM_TOGGLE_EXPAND, IDM_TOGGLE_GAMING, IDM_TOGGLE_GAMING_POS,
-    IDM_TOGGLE_HIDE_FULLSCREEN, IDM_TOGGLE_LYRICS, IDM_TOGGLE_SLEEP,
+    IDM_IDLE_COMPACT, IDM_IDLE_HAIRLINE, IDM_LINK_AUTO_PUSH, IDM_LINK_PAIR, IDM_LINK_PUSH_CLIP,
+    IDM_LINK_SEND_FILE, IDM_LINK_TOGGLE, IDM_LINK_UNPAIR, IDM_OPEN_NOTIFY_SETTINGS,
+    IDM_OPEN_UPDATE, IDM_TOGGLE_AUTOSTART, IDM_TOGGLE_EXPAND, IDM_TOGGLE_GAMING,
+    IDM_TOGGLE_GAMING_POS, IDM_TOGGLE_HIDE_FULLSCREEN, IDM_TOGGLE_LYRICS, IDM_TOGGLE_SLEEP,
 };
 use crate::win32::window::{
     animations_enabled, assert_topmost, capture_mouse, compute_gaming_hud_rect,
     compute_pill_rect_shifted, copy_text_to_clipboard, monitor_bounds_for_window,
-    open_external_url, open_settings_uri, release_mouse, set_click_through, set_no_activate,
-    IDT_ALERT_AUTOCOLLAPSE, IDT_ANIMATION, IDT_BRIGHTNESS_DEBOUNCE, IDT_EYE_BLINK_DELAY,
-    IDT_EYE_SLEEP, IDT_GAMING_NOTIF_REVERT, IDT_HOVER_LEAVE, IDT_HW_POLL, IDT_IDLE_STYLE,
-    IDT_LYRICS_DEBOUNCE, IDT_LYRICS_TICK, IDT_NOTES_AUTOSAVE, IDT_POMODORO_UI, IDT_POMODORO_WAKE,
-    WM_APP_EDIT_CHANGED, WM_APP_EDIT_ESCAPE, WM_APP_EDIT_FOCUS_LOST, WM_APP_EDIT_SUBMIT,
-    WM_APP_FULLSCREEN_CHECK, WM_APP_TRAY, WM_APP_WORKER_EVENT,
+    open_external_url, open_settings_uri, pick_file_for_link, release_mouse, set_click_through,
+    set_no_activate, IDT_ALERT_AUTOCOLLAPSE, IDT_ANIMATION, IDT_BRIGHTNESS_DEBOUNCE,
+    IDT_EYE_BLINK_DELAY, IDT_EYE_SLEEP, IDT_GAMING_NOTIF_REVERT, IDT_HOVER_LEAVE, IDT_HW_POLL,
+    IDT_IDLE_STYLE, IDT_LINK_PAIR_TIMEOUT, IDT_LYRICS_DEBOUNCE, IDT_LYRICS_TICK,
+    IDT_NOTES_AUTOSAVE, IDT_POMODORO_UI, IDT_POMODORO_WAKE, WM_APP_EDIT_CHANGED,
+    WM_APP_EDIT_ESCAPE, WM_APP_EDIT_FOCUS_LOST, WM_APP_EDIT_SUBMIT, WM_APP_FULLSCREEN_CHECK,
+    WM_APP_TRAY, WM_APP_WORKER_EVENT,
 };
 use crate::win32::RobiError;
 
@@ -78,6 +91,7 @@ const LYRICS_TICK_MS: u32 = 250;
 const ALERT_AUTOCOLLAPSE_MS: u32 = 8_000;
 const GAMING_NOTIF_REVERT_MS: u32 = 3_500;
 const USER_TIMER_MAX_MS: u64 = 0x7FFF_FFFF;
+const WM_CLIPBOARDUPDATE: u32 = 0x031D;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CollapsedPeekState {
@@ -106,6 +120,8 @@ pub struct App {
     focus_edit_on_settle: bool,
     last_eye_cue: PomodoroEyeCue,
     taskbar_created_msg: u32,
+    link_server: Option<LinkServerHandle>,
+    clip_listener: Option<ClipboardListenerGuard>,
 }
 
 impl App {
@@ -139,6 +155,8 @@ impl App {
             focus_edit_on_settle: false,
             last_eye_cue: PomodoroEyeCue::None,
             taskbar_created_msg,
+            link_server: None,
+            clip_listener: None,
         };
         app.paint_now();
         app.sync_fullscreen();
@@ -148,6 +166,9 @@ impl App {
         if app.state.mode != AppMode::Disabled && !std::env::args().any(|a| a == "--sleep") {
             if app.state.config.lyrics.enabled {
                 app.start_lyrics_smtc();
+            }
+            if app.state.config.link.enabled {
+                app.start_link_server_saved();
             }
             if updater::should_auto_check(&app.state.config.updates, now_unix_secs()) {
                 app.start_update_check(false);
@@ -357,6 +378,7 @@ impl App {
                     self.kill_timer(IDT_LYRICS_TICK);
                     self.kill_timer(IDT_LYRICS_DEBOUNCE);
                     self.state.lyrics.stop_smtc();
+                    self.stop_link_server();
                     if self.state.mode == AppMode::GamingHud {
                         self.kill_timer(IDT_GAMING_NOTIF_REVERT);
                         self.stop_hardware_poll();
@@ -472,6 +494,79 @@ impl App {
                             repaint = true;
                         }
                         self.sync_lyrics_timer();
+                    } else if let WorkerEvent::LinkPaired {
+                        generation,
+                        encrypted_psk_b64,
+                        fingerprint,
+                    } = event
+                    {
+                        if generation == self.state.link.generation {
+                            self.kill_timer(IDT_LINK_PAIR_TIMEOUT);
+                            self.state.link.pairing_modal = None;
+                            self.state.config.link.encrypted_psk_b64 = encrypted_psk_b64;
+                            self.state.config.link.enabled = true;
+                            let _ = config::save(&self.state.storage_dir, &self.state.config);
+                            self.sync_clipboard_listener();
+                            self.sync_edit_popup(false);
+                            self.tray.show_balloon(
+                                "Robi Link paired",
+                                &format!("Android paired (key FP: {fingerprint})."),
+                            );
+                            repaint = true;
+                        }
+                    } else if let WorkerEvent::LinkPeerConnected {
+                        generation,
+                        peer_ip,
+                    } = event
+                    {
+                        if generation == self.state.link.generation {
+                            self.state.link.peer_connected = true;
+                            self.state.link.peer_ip = peer_ip;
+                        }
+                    } else if let WorkerEvent::LinkPeerDisconnected { generation } = event {
+                        if generation == self.state.link.generation {
+                            self.state.link.peer_connected = false;
+                            self.state.link.peer_ip.clear();
+                        }
+                    } else if let WorkerEvent::LinkClipboardReceived { generation, text } = event {
+                        if generation == self.state.link.generation
+                            && copy_text_to_clipboard(self.hwnd, &text)
+                        {
+                            self.state.link.last_written_clip_seq =
+                                Some(clipboard_sequence_number());
+                            self.tray
+                                .show_balloon("Robi Link", "Clipboard updated from Android.");
+                        }
+                    } else if let WorkerEvent::LinkTransferCompleted {
+                        generation,
+                        filename,
+                        outbound,
+                        result,
+                    } = event
+                    {
+                        if generation == self.state.link.generation {
+                            match result {
+                                Ok(_) if outbound => self
+                                    .tray
+                                    .show_balloon("Robi Link", &format!("Sent {filename}.")),
+                                Ok(_) => self.tray.show_balloon(
+                                    "Robi Link",
+                                    &format!("Saved {filename} to Downloads\\RobiLink."),
+                                ),
+                                Err(err) => self.tray.show_balloon(
+                                    "Robi Link transfer failed",
+                                    &format!("{filename}: {err}"),
+                                ),
+                            }
+                        }
+                    } else if let WorkerEvent::LinkError {
+                        generation,
+                        message,
+                    } = event
+                    {
+                        if generation == self.state.link.generation {
+                            self.tray.show_balloon("Robi Link error", &message);
+                        }
                     } else if let WorkerEvent::LyricsFetched {
                         generation,
                         track_key,
@@ -613,10 +708,15 @@ impl App {
                 }
                 LRESULT(0)
             }
+            WM_CLIPBOARDUPDATE => {
+                self.on_clipboard_update();
+                LRESULT(0)
+            }
             WM_DESTROY => {
                 self.flush_notes_now();
                 self.edit_popup.hide();
                 self.kill_all_timers();
+                self.stop_link_server();
                 set_click_through(self.hwnd, false);
                 self.state.brightness.close_tab();
                 self.state.quick.close_tab();
@@ -675,6 +775,10 @@ impl App {
                 } else {
                     self.kill_timer(IDT_POMODORO_UI);
                 }
+            }
+            IDT_LINK_PAIR_TIMEOUT => {
+                self.kill_timer(IDT_LINK_PAIR_TIMEOUT);
+                self.cancel_link_pairing();
             }
             IDT_ALERT_AUTOCOLLAPSE => {
                 self.kill_timer(IDT_ALERT_AUTOCOLLAPSE);
@@ -859,6 +963,17 @@ impl App {
                     HoverTarget::Notes(action) => self.on_notes_action(action),
                     HoverTarget::Update(UpdateAction::Open) => self.open_available_update(),
                     HoverTarget::Update(UpdateAction::Dismiss) => self.dismiss_available_update(),
+                    HoverTarget::LinkModal(LinkModalAction::CopyUri) => {
+                        if let Some(ref modal) = self.state.link.pairing_modal {
+                            if copy_text_to_clipboard(self.hwnd, &modal.uri) {
+                                self.state.link.last_written_clip_seq =
+                                    Some(clipboard_sequence_number());
+                                self.tray
+                                    .show_balloon("Robi Link", "Pairing URI copied to clipboard.");
+                            }
+                        }
+                    }
+                    HoverTarget::LinkModal(LinkModalAction::Cancel) => self.cancel_link_pairing(),
                     _ => {}
                 }
             }
@@ -871,7 +986,11 @@ impl App {
             return;
         }
         if vk == VK_ESCAPE.0 {
-            self.collapse();
+            if self.state.link.pairing_modal.is_some() {
+                self.cancel_link_pairing();
+            } else {
+                self.collapse();
+            }
         } else if vk == VK_TAB.0 {
             // SAFETY: Checks MSB for Shift key down state.
             let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
@@ -1162,7 +1281,7 @@ impl App {
     }
 
     fn sync_edit_popup(&mut self, focus: bool) {
-        if self.state.mode != AppMode::Expanded {
+        if self.state.mode != AppMode::Expanded || self.state.link.pairing_modal.is_some() {
             self.edit_popup.hide();
             return;
         }
@@ -1371,6 +1490,9 @@ impl App {
         if self.state.mode != AppMode::Disabled && self.state.config.lyrics.enabled {
             self.start_lyrics_smtc();
         }
+        if self.state.mode != AppMode::Disabled && self.state.config.link.enabled {
+            self.start_link_server_saved();
+        }
         self.sync_lyrics_timer();
         self.reassert_topmost_if_visible();
     }
@@ -1480,12 +1602,19 @@ impl App {
             }
             IDM_TOGGLE_AUTOSTART => self.toggle_autostart(),
             IDM_TOGGLE_LYRICS => self.toggle_lyrics(),
+            IDM_LINK_TOGGLE => self.toggle_link_enabled(),
+            IDM_LINK_PAIR => self.start_link_pairing(),
+            IDM_LINK_PUSH_CLIP => self.push_clipboard_to_link(),
+            IDM_LINK_SEND_FILE => self.send_file_to_link(),
+            IDM_LINK_AUTO_PUSH => self.toggle_link_auto_push(),
+            IDM_LINK_UNPAIR => self.unpair_link(),
             IDM_CHECK_UPDATES => self.start_update_check(true),
             IDM_OPEN_UPDATE => self.open_available_update(),
             IDM_EXIT => {
                 self.flush_notes_now();
                 self.edit_popup.hide();
                 self.kill_all_timers();
+                self.stop_link_server();
                 set_click_through(self.hwnd, false);
                 self.state.brightness.close_tab();
                 self.state.quick.close_tab();
@@ -1526,6 +1655,10 @@ impl App {
                 .updater
                 .visible_update(&self.state.config.updates.dismissed_version)
                 .map(|r| r.tag_name.as_str()),
+            link_enabled: self.state.config.link.enabled,
+            link_paired: !self.state.config.link.encrypted_psk_b64.is_empty(),
+            link_auto_push: self.state.config.link.auto_push_clipboard,
+            link_peer_connected: self.state.link.peer_connected,
         });
         if cmd != 0 {
             self.handle_menu_command(cmd);
@@ -2068,6 +2201,7 @@ impl App {
         self.state.ai.cancel_inflight();
         self.state.notes.cancel_inflight();
         self.state.lyrics.stop_smtc();
+        self.stop_link_server();
         self.state.updater.cancel_inflight();
         self.state.mode = AppMode::Disabled;
         self.state.hover = HoverTarget::None;
@@ -2099,6 +2233,9 @@ impl App {
         if self.state.mode == AppMode::Collapsed {
             if self.state.config.lyrics.enabled {
                 self.start_lyrics_smtc();
+            }
+            if self.state.config.link.enabled {
+                self.start_link_server_saved();
             }
             self.sync_pomodoro_timers(now);
             self.arm_collapsed_idle_timers(now);
@@ -2469,8 +2606,255 @@ impl App {
             IDT_NOTES_AUTOSAVE,
             IDT_LYRICS_DEBOUNCE,
             IDT_LYRICS_TICK,
+            IDT_LINK_PAIR_TIMEOUT,
         ] {
             self.kill_timer(id);
+        }
+    }
+
+    fn stop_link_server(&mut self) {
+        self.kill_timer(IDT_LINK_PAIR_TIMEOUT);
+        self.clip_listener = None;
+        if let Some(handle) = self.link_server.take() {
+            handle.shutdown_and_join();
+        }
+        self.state.link.reset_session();
+    }
+
+    fn load_saved_link_psk(&self) -> Option<Psk256> {
+        let b64 = self.state.config.link.encrypted_psk_b64.trim();
+        if b64.is_empty() {
+            return None;
+        }
+        let blob = unprotect_secret_b64_with_entropy(b64, LINK_DPAPI_ENTROPY).ok()?;
+        let bytes: [u8; 32] = blob.as_bytes().try_into().ok()?;
+        Some(Psk256::from_bytes(bytes))
+    }
+
+    fn start_link_server_saved(&mut self) {
+        self.stop_link_server();
+        let saved_psk = self.load_saved_link_psk();
+        if saved_psk.is_none() {
+            return;
+        }
+        let port = self.state.config.link.port.max(1024);
+        match LinkServerHandle::start(
+            port,
+            saved_psk,
+            None,
+            self.worker_queue.clone(),
+            UiNotifier(self.hwnd.0 as isize),
+            self.state.link.generation,
+        ) {
+            Ok(handle) => {
+                self.link_server = Some(handle);
+                self.sync_clipboard_listener();
+            }
+            Err(err) => {
+                self.tray.show_balloon("Robi Link error", &err.to_string());
+            }
+        }
+    }
+
+    fn sync_clipboard_listener(&mut self) {
+        let want = self.state.config.link.enabled
+            && self.state.config.link.auto_push_clipboard
+            && self.link_server.is_some()
+            && self.state.mode != AppMode::Disabled;
+        if want && self.clip_listener.is_none() {
+            self.clip_listener = ClipboardListenerGuard::register(self.hwnd).ok();
+        } else if !want {
+            self.clip_listener = None;
+        }
+    }
+
+    fn toggle_link_enabled(&mut self) {
+        if !self.state.config.link.enabled {
+            if self.state.config.link.encrypted_psk_b64.is_empty() {
+                // Keep link.enabled = false until QR pairing actually succeeds.
+                self.start_link_pairing();
+                return;
+            }
+            self.state.config.link.enabled = true;
+            let _ = config::save(&self.state.storage_dir, &self.state.config);
+            if self.state.mode != AppMode::Disabled {
+                self.start_link_server_saved();
+            }
+        } else {
+            self.state.config.link.enabled = false;
+            let _ = config::save(&self.state.storage_dir, &self.state.config);
+            self.stop_link_server();
+        }
+    }
+
+    fn toggle_link_auto_push(&mut self) {
+        self.state.config.link.auto_push_clipboard = !self.state.config.link.auto_push_clipboard;
+        let _ = config::save(&self.state.storage_dir, &self.state.config);
+        self.sync_clipboard_listener();
+    }
+
+    fn start_link_pairing(&mut self) {
+        let lan_ip = match discover_lan_ipv4(&self.state.config.link.bind_ip_override) {
+            Ok(ip) => ip,
+            Err(err) => {
+                self.tray
+                    .show_balloon("Robi Link pairing", &err.to_string());
+                return;
+            }
+        };
+        let mut psk_bytes = [0u8; 32];
+        if fill_csprng(&mut psk_bytes).is_err() {
+            self.tray
+                .show_balloon("Robi Link pairing", "CSPRNG unavailable.");
+            return;
+        }
+        let pairing_psk = Psk256::from_bytes(psk_bytes);
+        volatile_zeroize(&mut psk_bytes);
+
+        let port = self.state.config.link.port.max(1024);
+        let pc_name = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Robi-PC".to_string());
+        let (uri, fp) = build_pairing_uri(lan_ip, port, &pairing_psk, &pc_name);
+        let Ok((qr_size, qr_modules)) = encode_qr_matrix(&uri) else {
+            self.tray
+                .show_balloon("Robi Link pairing", "Failed to encode QR code.");
+            return;
+        };
+
+        if self.state.mode == AppMode::Disabled {
+            self.wake_from_disabled();
+        }
+        self.stop_link_server();
+        let saved_psk = self.load_saved_link_psk();
+        match LinkServerHandle::start(
+            port,
+            saved_psk,
+            Some(pairing_psk),
+            self.worker_queue.clone(),
+            UiNotifier(self.hwnd.0 as isize),
+            self.state.link.generation,
+        ) {
+            Ok(handle) => {
+                let bound = handle.bound_port();
+                self.link_server = Some(handle);
+                self.edit_popup.hide();
+                self.state.link.pairing_modal = Some(PairingModalData {
+                    uri,
+                    qr_size,
+                    qr_modules,
+                    fingerprint: fp,
+                    endpoint: format!("{lan_ip}:{bound}"),
+                });
+                // SAFETY: One-shot 120s pairing window timer; killed on pair, cancel, or teardown.
+                unsafe {
+                    SetTimer(
+                        Some(self.hwnd),
+                        IDT_LINK_PAIR_TIMEOUT,
+                        PAIR_TIMEOUT_MS,
+                        None,
+                    )
+                };
+                if !self.state.is_expanded_or_expanding() {
+                    self.expand(None, true, false);
+                } else {
+                    self.paint_now();
+                }
+            }
+            Err(err) => {
+                self.tray.show_balloon("Robi Link error", &err.to_string());
+            }
+        }
+    }
+
+    fn cancel_link_pairing(&mut self) {
+        self.kill_timer(IDT_LINK_PAIR_TIMEOUT);
+        self.state.link.pairing_modal = None;
+        let (keep_running, cfg_changed) =
+            reconcile_link_config_on_pair_cancel(&mut self.state.config.link);
+        if cfg_changed {
+            let _ = config::save(&self.state.storage_dir, &self.state.config);
+        }
+        if keep_running && self.state.mode != AppMode::Disabled {
+            self.start_link_server_saved();
+        } else {
+            self.stop_link_server();
+        }
+        self.sync_edit_popup(false);
+        self.paint_now();
+    }
+
+    fn unpair_link(&mut self) {
+        self.stop_link_server();
+        self.state.config.link.encrypted_psk_b64.clear();
+        self.state.config.link.paired_device_name.clear();
+        self.state.config.link.enabled = false;
+        let _ = config::save(&self.state.storage_dir, &self.state.config);
+        self.tray
+            .show_balloon("Robi Link", "Phone unpaired and key cleared.");
+        self.paint_now();
+    }
+
+    fn push_clipboard_to_link(&mut self) {
+        if should_skip_sensitive_clipboard() {
+            self.tray
+                .show_balloon("Robi Link", "Skipped sensitive clipboard content.");
+            return;
+        }
+        let Some(ref server) = self.link_server else {
+            self.tray
+                .show_balloon("Robi Link", "Enable Robi Link first.");
+            return;
+        };
+        match read_text_from_clipboard(self.hwnd, MAX_CLIP_BYTES) {
+            Ok(Some(text)) if !text.is_empty() => match server.push_or_stage_clipboard(text) {
+                Ok(true) => self.tray.show_balloon("Robi Link", "Clipboard sent live."),
+                Ok(false) => self
+                    .tray
+                    .show_balloon("Robi Link", "Clipboard staged for Android Pull."),
+                Err(err) => self.tray.show_balloon("Robi Link", &err.to_string()),
+            },
+            Ok(_) => self
+                .tray
+                .show_balloon("Robi Link", "Clipboard has no text."),
+            Err(err) => self.tray.show_balloon("Robi Link", &err.to_string()),
+        }
+    }
+
+    fn send_file_to_link(&mut self) {
+        let Some(ref server) = self.link_server else {
+            self.tray
+                .show_balloon("Robi Link", "Enable Robi Link first.");
+            return;
+        };
+        if !self.state.link.peer_connected {
+            self.tray
+                .show_balloon("Robi Link", "Enable Live Link on Android first.");
+            return;
+        }
+        if let Some(path) = pick_file_for_link(self.hwnd) {
+            if let Err(err) = server.send_file(path) {
+                self.tray.show_balloon("Robi Link", &err.to_string());
+            }
+        }
+    }
+
+    fn on_clipboard_update(&mut self) {
+        if !self.state.config.link.enabled || !self.state.config.link.auto_push_clipboard {
+            return;
+        }
+        let seq = clipboard_sequence_number();
+        if should_ignore_clipboard_update(seq, self.state.link.last_written_clip_seq) {
+            return;
+        }
+        if should_skip_sensitive_clipboard() {
+            return;
+        }
+        let Some(ref server) = self.link_server else {
+            return;
+        };
+        if let Ok(Some(text)) = read_text_from_clipboard(self.hwnd, MAX_CLIP_BYTES) {
+            if !text.is_empty() {
+                let _ = server.push_or_stage_clipboard(text);
+            }
         }
     }
 
@@ -2614,6 +2998,16 @@ fn unpack_dip_coords(lparam: LPARAM, dpi_scale: f32) -> (f32, f32) {
     (x / dpi_scale, y / dpi_scale)
 }
 
+fn reconcile_link_config_on_pair_cancel(cfg: &mut config::LinkConfig) -> (bool, bool) {
+    if cfg.encrypted_psk_b64.trim().is_empty() {
+        let changed = cfg.enabled;
+        cfg.enabled = false;
+        (false, changed)
+    } else {
+        (cfg.enabled, false)
+    }
+}
+
 fn build_tooltip(state: &AppState) -> String {
     let status = if state.mode == AppMode::Disabled {
         "Robi (Sleeping)"
@@ -2626,5 +3020,32 @@ fn build_tooltip(state: &AppState) -> String {
         status.to_string()
     } else {
         format!("{status} - Hotkey conflict: {}", state.hotkey_conflicts)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pair_cancel_disables_unpaired_and_preserves_paired_config() {
+        let mut unpaired = config::LinkConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let (keep, changed) = reconcile_link_config_on_pair_cancel(&mut unpaired);
+        assert!(!keep);
+        assert!(changed);
+        assert!(!unpaired.enabled);
+
+        let mut paired = config::LinkConfig {
+            enabled: true,
+            encrypted_psk_b64: "ALREADY_PAIRED".to_string(),
+            ..Default::default()
+        };
+        let (keep_p, changed_p) = reconcile_link_config_on_pair_cancel(&mut paired);
+        assert!(keep_p);
+        assert!(!changed_p);
+        assert!(paired.enabled);
     }
 }

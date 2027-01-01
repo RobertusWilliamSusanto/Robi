@@ -3,11 +3,17 @@ use std::sync::atomic::{compiler_fence, Ordering};
 
 use windows::Win32::Devices::Bluetooth::{BluetoothFindDeviceClose, HBLUETOOTH_DEVICE_FIND};
 use windows::Win32::Devices::Display::{DestroyPhysicalMonitors, PHYSICAL_MONITOR};
-use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL, HWND, S_FALSE, S_OK};
+use windows::Win32::Foundation::{
+    CloseHandle, LocalFree, HANDLE, HGLOBAL, HLOCAL, HWND, S_FALSE, S_OK,
+};
 use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HBRUSH, HFONT};
 use windows::Win32::NetworkManagement::WiFi::{WlanCloseHandle, WlanFreeMemory};
 use windows::Win32::Networking::WinHttp::WinHttpCloseHandle;
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, CloseClipboard, RemoveClipboardFormatListener,
+};
+use windows::Win32::System::Memory::GlobalUnlock;
 use windows::Win32::System::Performance::{PdhCloseQuery, PDH_HQUERY};
 use windows::Win32::System::Registry::{RegCloseKey, HKEY};
 use windows::Win32::System::Variant::{VariantClear, VARIANT};
@@ -402,6 +408,52 @@ impl Drop for BtFindGuard {
         if !self.0.is_invalid() {
             // SAFETY: Closes valid Bluetooth find handle returned by BluetoothFindFirstDevice.
             let _ = unsafe { BluetoothFindDeviceClose(self.0) };
+        }
+    }
+}
+
+pub struct ClipboardGuard;
+
+impl Drop for ClipboardGuard {
+    fn drop(&mut self) {
+        // SAFETY: Always paired with a successful OpenClipboard on the same thread.
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+pub struct GlobalLockGuard(HGLOBAL);
+
+impl GlobalLockGuard {
+    pub fn new(hmem: HGLOBAL) -> Self {
+        Self(hmem)
+    }
+}
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Pairs with a successful GlobalLock on this valid HGLOBAL.
+            let _ = unsafe { GlobalUnlock(self.0) };
+        }
+    }
+}
+
+pub struct ClipboardListenerGuard(HWND);
+
+impl ClipboardListenerGuard {
+    pub fn register(hwnd: HWND) -> Result<Self, RobiError> {
+        // SAFETY: hwnd is a valid UI-thread window owned by this process.
+        unsafe { AddClipboardFormatListener(hwnd) }
+            .map_err(|_| RobiError::last_win32("AddClipboardFormatListener"))?;
+        Ok(Self(hwnd))
+    }
+}
+
+impl Drop for ClipboardListenerGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            // SAFETY: Removes the clipboard listener registered for this HWND.
+            let _ = unsafe { RemoveClipboardFormatListener(self.0) };
         }
     }
 }

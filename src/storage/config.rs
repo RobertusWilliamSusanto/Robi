@@ -11,6 +11,7 @@ pub const ALT_GEMINI_MODEL: &str = "gemini-3.8-flash";
 pub const DEFAULT_OLLAMA_ENDPOINT: &str = "http://localhost:11434/v1/chat/completions";
 pub const DEFAULT_OLLAMA_MODEL: &str = "gemma3:4b";
 pub const DEFAULT_FONT_FAMILY: &str = "Hitmarker Text";
+pub const DEFAULT_LINK_PORT: u16 = 52841;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
@@ -24,6 +25,7 @@ pub struct AppConfig {
     pub ai: AiConfig,
     pub updates: UpdatesConfig,
     pub lyrics: LyricsConfig,
+    pub link: LinkConfig,
 }
 
 impl Default for AppConfig {
@@ -38,6 +40,7 @@ impl Default for AppConfig {
             ai: AiConfig::default(),
             updates: UpdatesConfig::default(),
             lyrics: LyricsConfig::default(),
+            link: LinkConfig::default(),
         }
     }
 }
@@ -196,6 +199,30 @@ pub struct LyricsConfig {
     pub enabled: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LinkConfig {
+    pub enabled: bool,
+    pub port: u16,
+    pub bind_ip_override: String,
+    pub auto_push_clipboard: bool,
+    pub encrypted_psk_b64: String,
+    pub paired_device_name: String,
+}
+
+impl Default for LinkConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            port: DEFAULT_LINK_PORT,
+            bind_ip_override: String::new(),
+            auto_push_clipboard: false,
+            encrypted_psk_b64: String::new(),
+            paired_device_name: String::new(),
+        }
+    }
+}
+
 pub fn config_path(dir: &Path) -> PathBuf {
     dir.join(CONFIG_FILE_NAME)
 }
@@ -255,6 +282,17 @@ mod tests {
         assert!(partial.updates.dismissed_version.is_empty());
         assert!(!partial.lyrics.enabled);
         assert_eq!(partial.general.font_family, DEFAULT_FONT_FAMILY);
+    }
+
+    #[test]
+    fn link_config_defaults_disabled_and_backward_compatible() {
+        let partial: AppConfig = serde_json::from_str(r#"{"schema_version":1}"#).unwrap();
+        assert!(!partial.link.enabled);
+        assert_eq!(partial.link.port, DEFAULT_LINK_PORT);
+        assert!(partial.link.bind_ip_override.is_empty());
+        assert!(!partial.link.auto_push_clipboard);
+        assert!(partial.link.encrypted_psk_b64.is_empty());
+        assert!(partial.link.paired_device_name.is_empty());
     }
 
     #[test]

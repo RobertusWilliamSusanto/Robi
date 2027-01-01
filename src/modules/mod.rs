@@ -3,6 +3,7 @@ pub mod brightness;
 pub mod currency;
 pub mod gaming;
 pub mod hardware;
+pub mod link;
 pub mod lyrics;
 pub mod notes;
 pub mod pomodoro;
@@ -102,6 +103,32 @@ pub enum WorkerEvent {
         generation: u64,
         track_key: String,
         result: Result<lyrics::LyricsContent, String>,
+    },
+    LinkPaired {
+        generation: u64,
+        encrypted_psk_b64: String,
+        fingerprint: String,
+    },
+    LinkPeerConnected {
+        generation: u64,
+        peer_ip: String,
+    },
+    LinkPeerDisconnected {
+        generation: u64,
+    },
+    LinkClipboardReceived {
+        generation: u64,
+        text: String,
+    },
+    LinkTransferCompleted {
+        generation: u64,
+        filename: String,
+        outbound: bool,
+        result: Result<String, String>,
+    },
+    LinkError {
+        generation: u64,
+        message: String,
     },
 }
 

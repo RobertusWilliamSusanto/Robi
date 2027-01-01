@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod audio_ctrl;
 pub mod autostart;
+pub mod clipboard;
 pub mod display;
 pub mod dpapi;
 pub mod edit_ctrl;

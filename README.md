@@ -69,6 +69,25 @@ Tabs 1 through 4 require no account or API key. To enable Tab 5 (`Ask`):
 
 To run 100% offline instead, click **Use local Ollama (offline)** with Ollama listening on `http://localhost:11434`.
 
+## Robi Link (Optional LAN Companion)
+Robi Link pairs `robi.exe` on Windows with a native Kotlin Android APK (`robi-link.apk`) over local Wi-Fi (RFC 1918 private networks only). It stays off by default (`0` sockets, `0.0%` idle CPU) and sends no data to any cloud or relay server.
+
+- **Security:** Encrypts every frame with `ChaCha20-Poly1305` and per-connection `HKDF-SHA256` keys. Stores the 256-bit pairing key in Windows DPAPI and `AndroidKeyStore` (`allowBackup="false"`).
+- **Clipboard sync:** PC to phone pushes live when Live Link is open or stages text in RAM for one-tap pull. Phone to PC works through the Android Share Sheet or the **Push Clip to PC** Quick Settings tile (obeys Android 10+ background clipboard restrictions).
+- **File transfer:** Streams files in 64 KB chunks directly to disk (`Downloads\RobiLink` on Windows and `Download/RobiLink` on Android) with SHA-256 verification and automatic `.part` / `IS_PENDING` cleanup on abort.
+
+### Sideload the Android APK (Android 10+)
+1. Download `robi-link.apk` and `robi-link-android-sha256.txt` from GitHub Releases.
+2. Verify the checksum on your PC (`Get-FileHash .\robi-link.apk -Algorithm SHA256`) or phone.
+3. Open `robi-link.apk` on Android, allow **Install unknown apps** for your browser or file manager, and complete installation.
+4. Pull down Android Quick Settings, edit tiles, and add **Push Clip to PC**.
+
+### Pair Windows and Android
+1. Right-click the Robi tray icon and select **Robi Link (LAN)** -> **Pair Phone (QR)**.
+2. When Windows Defender Firewall prompts on first launch, check **Private networks** only and leave **Public networks** unchecked.
+3. Open **Robi Link** on Android, tap **Scan QR from Robi** (or **Paste Pairing URI**), and scan the code within 120 seconds.
+4. If your router assigns your PC a new DHCP address later, tap **Update IP (DHCP)** in the Android app instead of unpairing.
+
 ## Keyboard Shortcuts
 
 | Scope | Shortcut | Action |
@@ -96,6 +115,7 @@ cargo build --release
 - [Design System](docs/DESIGN.md)
 - [Architecture](docs/ARCHITECTURE.md)
 - [Windows API Spec](docs/WINDOWS_API_SPEC.md)
+- [Robi Link Spec](docs/LINK_SPEC.md)
 - [Roadmap](docs/ROADMAP.md)
 - [Engineering Manual](AGENTS.md)
 

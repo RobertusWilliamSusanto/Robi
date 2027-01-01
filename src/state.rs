@@ -86,6 +86,41 @@ impl Tab {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinkModalAction {
+    CopyUri,
+    Cancel,
+}
+
+#[derive(Clone, Debug)]
+pub struct PairingModalData {
+    pub uri: String,
+    pub qr_size: usize,
+    pub qr_modules: Vec<bool>,
+    pub fingerprint: String,
+    pub endpoint: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LinkUiState {
+    pub generation: u64,
+    pub peer_connected: bool,
+    pub peer_ip: String,
+    pub last_written_clip_seq: Option<u32>,
+    pub pairing_modal: Option<PairingModalData>,
+}
+
+impl LinkUiState {
+    pub fn reset_session(&mut self) -> u64 {
+        self.generation = self.generation.wrapping_add(1);
+        self.peer_connected = false;
+        self.peer_ip.clear();
+        self.last_written_clip_seq = None;
+        self.pairing_modal = None;
+        self.generation
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HoverTarget {
     None,
     CollapsedPill,
@@ -99,6 +134,7 @@ pub enum HoverTarget {
     Ai(AiAction),
     Notes(NotesAction),
     Update(UpdateAction),
+    LinkModal(LinkModalAction),
 }
 
 pub struct AppState {
@@ -125,6 +161,7 @@ pub struct AppState {
     pub notes: NotesState,
     pub updater: UpdaterState,
     pub lyrics: LyricsState,
+    pub link: LinkUiState,
 }
 
 impl AppState {
@@ -160,6 +197,7 @@ impl AppState {
             notes,
             updater: UpdaterState::default(),
             lyrics: LyricsState::default(),
+            link: LinkUiState::default(),
         }
     }
 
@@ -216,5 +254,29 @@ mod tests {
         assert!(!s.is_dirty);
         assert!(s.set_hover(HoverTarget::CollapsedPill));
         assert!(s.is_dirty);
+    }
+
+    #[test]
+    fn link_ui_state_resets_on_disabled_and_unpair() {
+        let mut s = LinkUiState {
+            generation: 3,
+            peer_connected: true,
+            peer_ip: "192.168.1.5".to_string(),
+            last_written_clip_seq: Some(99),
+            pairing_modal: Some(PairingModalData {
+                uri: "robilink://v1?ip=192.168.1.5&port=52841&psk=abc&fp=01020304&name=PC"
+                    .to_string(),
+                qr_size: 21,
+                qr_modules: vec![false; 441],
+                fingerprint: "01020304".to_string(),
+                endpoint: "192.168.1.5:52841".to_string(),
+            }),
+        };
+        let next_gen = s.reset_session();
+        assert_eq!(next_gen, 4);
+        assert!(!s.peer_connected);
+        assert!(s.peer_ip.is_empty());
+        assert!(s.pairing_modal.is_none());
+        assert_eq!(s.last_written_clip_seq, None);
     }
 }

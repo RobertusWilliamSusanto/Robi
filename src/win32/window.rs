@@ -57,6 +57,7 @@ pub const IDT_GAMING_NOTIF_REVERT: usize = 11;
 pub const IDT_NOTES_AUTOSAVE: usize = 12;
 pub const IDT_LYRICS_DEBOUNCE: usize = 13;
 pub const IDT_LYRICS_TICK: usize = 14;
+pub const IDT_LINK_PAIR_TIMEOUT: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MonitorLayout {
@@ -303,6 +304,30 @@ pub fn atomic_replace_file(src: &Path, dst: &Path) -> Result<(), RobiError> {
         )
     }
     .map_err(|e| RobiError::from_hr("MoveFileExW", e))
+}
+
+/// Opens the native Windows file picker via IFileOpenDialog (STA UI thread).
+pub fn pick_file_for_link(hwnd: HWND) -> Option<std::path::PathBuf> {
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+    use windows::Win32::UI::Shell::{
+        FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
+        SIGDN_FILESYSPATH,
+    };
+
+    // SAFETY: Main UI thread is initialized as COM STA; dialog object is released on drop.
+    let dialog: IFileOpenDialog =
+        unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.ok()?;
+    // SAFETY: Sets standard file-must-exist flags without modifying process CWD.
+    unsafe {
+        let _ = dialog.SetOptions(FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_NOCHANGEDIR);
+        dialog.Show(Some(hwnd)).ok()?;
+    }
+    // SAFETY: Retrieves selected shell item and allocates display path freed by CoTaskMemFree.
+    let item = unsafe { dialog.GetResult() }.ok()?;
+    let pwstr = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+    let path_res = unsafe { pwstr.to_string() };
+    unsafe { CoTaskMemFree(Some(pwstr.0 as *const std::ffi::c_void)) };
+    path_res.ok().map(std::path::PathBuf::from)
 }
 
 fn monitor_layout_from_hmonitor(
