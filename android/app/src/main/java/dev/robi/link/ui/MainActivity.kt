@@ -21,9 +21,13 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import dev.robi.link.crypto.KeystoreVault
+import dev.robi.link.island.IslandOverlayService
+import dev.robi.link.island.IslandPrefs
+import dev.robi.link.island.RobiNotificationListenerService
 import dev.robi.link.net.LinkClient
 import dev.robi.link.net.PairingInfo
 import dev.robi.link.net.PairingUri
@@ -38,11 +42,21 @@ class MainActivity : Activity() {
     private lateinit var activeActionsBox: LinearLayout
     private lateinit var liveLinkBtn: Button
     private lateinit var hyperOsBanner: LinearLayout
+    private lateinit var islandToggleBtn: Button
+    private lateinit var overlayPermView: TextView
+    private lateinit var notifPermView: TextView
+    private lateinit var restrictedHintView: TextView
+    private lateinit var calLabelView: TextView
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(buildUi())
         refreshStatus()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshIslandCard()
     }
 
     override fun onDestroy() {
@@ -182,6 +196,8 @@ class MainActivity : Activity() {
         activeActionsBox.addView(makeButton("Unpair & Clear Key", "#3B1D24") { unpair() })
         root.addView(activeActionsBox)
 
+        root.addView(buildIslandCard())
+
         val hint = TextView(this).apply {
             text = "Tip: Add the \"Push Clip to PC\" Quick Settings tile for one-tap clipboard sync."
             textSize = 12f
@@ -195,6 +211,163 @@ class MainActivity : Activity() {
             setBackgroundColor(Color.parseColor("#0F1115"))
             addView(root)
         }
+    }
+
+    private fun buildIslandCard(): LinearLayout {
+        val cfg = IslandPrefs.load(this)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg(Color.parseColor("#181B22"), 16)
+            setPadding(dp(18), dp(16), dp(18), dp(16))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+            ).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(12)
+            }
+        }
+        card.addView(TextView(this).apply {
+            text = "Dynamic Island (Optional)"
+            textSize = 16f
+            setTextColor(Color.parseColor("#F4F4F6"))
+        })
+        card.addView(TextView(this).apply {
+            text = "Off by default. Shows Robi Eyes, synced lyrics, media controls, and mini Pomodoro."
+            textSize = 12f
+            setTextColor(Color.parseColor("#A8A8B3"))
+            setPadding(0, dp(4), 0, dp(10))
+        })
+
+        islandToggleBtn = makeButton("Enable Dynamic Island", "#2563EB") { toggleIsland() }
+        card.addView(islandToggleBtn)
+
+        overlayPermView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#A8A8B3"))
+            setPadding(0, dp(2), 0, dp(6))
+        }
+        card.addView(overlayPermView)
+        card.addView(makeButton("Overlay Permission Settings", "#232732") {
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.fromParts("package", packageName, null),
+                ),
+            )
+        })
+
+        notifPermView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#A8A8B3"))
+            setPadding(0, dp(2), 0, dp(4))
+        }
+        card.addView(notifPermView)
+        restrictedHintView = TextView(this).apply {
+            text = "Sideloaded APK? Open App Info -> 3-dot menu -> Allow restricted settings to enable Notification access."
+            textSize = 11f
+            setTextColor(Color.parseColor("#F5DFB0"))
+            setPadding(0, 0, 0, dp(6))
+        }
+        card.addView(restrictedHintView)
+        card.addView(makeButton("Notification Access (Lyrics Only)", "#232732") {
+            startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+        })
+
+        calLabelView = TextView(this).apply {
+            textSize = 12f
+            setTextColor(Color.parseColor("#A8A8B3"))
+            setPadding(0, dp(6), 0, dp(4))
+        }
+        card.addView(calLabelView)
+
+        var xVal = cfg.offsetXdp
+        var yVal = cfg.offsetYdp
+        var scaleVal = cfg.scalePct
+
+        fun pushCal() {
+            IslandPrefs.saveCalibration(this, xVal, yVal, scaleVal)
+            calLabelView.text = "Calibration: X ${xVal}dp  |  Y ${yVal}dp  |  Scale $scaleVal%"
+            if (IslandOverlayService.isRunning) {
+                startService(
+                    Intent(this, IslandOverlayService::class.java).apply {
+                        action = IslandOverlayService.ACTION_UPDATE_CONFIG
+                    },
+                )
+            }
+        }
+
+        fun makeSlider(label: String, max: Int, initial: Int, onChange: (Int) -> Unit) {
+            card.addView(TextView(this).apply {
+                text = label
+                textSize = 11f
+                setTextColor(Color.parseColor("#7D808C"))
+            })
+            card.addView(SeekBar(this).apply {
+                this.max = max
+                progress = initial
+                setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                    override fun onProgressChanged(seekBar: SeekBar?, p: Int, fromUser: Boolean) {
+                        if (fromUser) {
+                            onChange(p)
+                            pushCal()
+                        }
+                    }
+
+                    override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                    override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                })
+            })
+        }
+
+        makeSlider("Offset X (-80..+80 dp)", 160, xVal + 80) { p -> xVal = p - 80 }
+        makeSlider("Offset Y (-20..+60 dp)", 80, yVal + 20) { p -> yVal = p - 20 }
+        makeSlider("Pill Scale (80..140%)", 60, scaleVal - 80) { p -> scaleVal = p + 80 }
+        calLabelView.text = "Calibration: X ${xVal}dp  |  Y ${yVal}dp  |  Scale $scaleVal%"
+
+        return card
+    }
+
+    private fun refreshIslandCard() {
+        if (!::islandToggleBtn.isInitialized) return
+        val enabled = IslandPrefs.isEnabled(this)
+        val hasOverlay = Settings.canDrawOverlays(this)
+        val hasNotif = RobiNotificationListenerService.isPermissionGranted(this)
+        islandToggleBtn.text = if (enabled) "Disable Dynamic Island" else "Enable Dynamic Island"
+        overlayPermView.text = "Display over other apps: ${if (hasOverlay) "Granted" else "Required"}"
+        notifPermView.text = "Notification access (MediaSession): ${if (hasNotif) "Granted" else "Optional for lyrics"}"
+        restrictedHintView.visibility = if (hasNotif) TextView.GONE else TextView.VISIBLE
+    }
+
+    private fun toggleIsland() {
+        val next = !IslandPrefs.isEnabled(this)
+        if (next && !Settings.canDrawOverlays(this)) {
+            toast("Grant Display over other apps first")
+            startActivity(
+                Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.fromParts("package", packageName, null),
+                ),
+            )
+            return
+        }
+        if (next && Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), REQ_NOTIF_ISLAND)
+            return
+        }
+        IslandPrefs.setEnabled(this, next)
+        if (next) {
+            startForegroundService(Intent(this, IslandOverlayService::class.java))
+        } else {
+            startService(
+                Intent(this, IslandOverlayService::class.java).apply {
+                    action = IslandOverlayService.ACTION_STOP
+                },
+            )
+        }
+        refreshIslandCard()
     }
 
     private fun refreshStatus() {
@@ -266,6 +439,12 @@ class MainActivity : Activity() {
                 toggleLiveLink()
             } else {
                 toast("Notification permission needed for Live Link status")
+            }
+        } else if (requestCode == REQ_NOTIF_ISLAND) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                toggleIsland()
+            } else {
+                toast("Notification permission needed for Dynamic Island service")
             }
         }
     }
@@ -386,5 +565,6 @@ class MainActivity : Activity() {
     companion object {
         private const val REQ_SCAN_QR = 100
         private const val REQ_NOTIF = 101
+        private const val REQ_NOTIF_ISLAND = 102
     }
 }
